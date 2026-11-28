@@ -12,6 +12,12 @@ It has no model inside. Any AI orchestration happens inside one lane, within the
 
 Status: the first change (`openspec/changes/add-dispatcher/`) is built and tested against a stand-in server of its own (2026-11-28). It has not yet run against a real Kaban server with runs.
 
+## The same-user limit: read this first
+
+**The command runs as you, the user who runs the dispatcher, and can read anything you can**: the configuration, the dispatcher's own token file and every other profile's reporter token file included. The reporter token keeps a well-behaved agent's reports apart from the dispatcher's; it is **not a security boundary**. An agent you do not trust must run in a sandbox or as another user, which this version does not do.
+
+What this version does to narrow accidental leaks: it refuses a configuration or token file that the group or others may read or write; it gives the command a minimal environment (secrets in your own environment do not reach it unless a profile names them in `inherit_env`); and it shows no token and no `env` value in its log.
+
 ## What it needs from the Kaban server
 
 The Kaban server is a separate project. This program is only a client of its HTTP API and event stream, as specified in that project's OpenSpec changes: board workflows (lane kinds, `skill`, `runner`, actor kinds, `outcomes`), runs (claim, report, the card's run of its current visit, `run.changed` events), actor identity (tokens and `whoami`), comments and the stream ping. It never reads or writes the server's data files.
@@ -61,7 +67,7 @@ To use it on a board: make the board's `agent` lanes name a `skill` and a `runne
 | 0 | clean stop (every run held was reported or had ended); clean `--check`; `--help`, `--version` |
 | 1 | stopped with at least one run left unreported, or an internal error |
 | 2 | usage error |
-| 3 | configuration error, including a token whose actor is not `actor` |
+| 3 | configuration error, including a token whose actor is not `actor`, a configuration or token file the group or others may read or write, and a state directory another dispatcher is using |
 | 4 | server not reached at start (or by `--check`) |
 | 5 | token refused (401), at start or later; it wins over 1 |
 | 6 | `--check` found a problem on the server's side |
@@ -73,7 +79,7 @@ One TOML file, read once at start-up: top-level keys and the tables `server`, `t
 ```toml
 actor = "dispatcher"            # required; this dispatcher's own actor name
 boards = ["factory"]            # optional; left out: every board on the server
-state_dir = "state"             # run folders; created with mode 0700
+state_dir = "state"             # run folders and the file `lock`; created with mode 0700
 skills_dir = "skills"           # must exist; skill <name> is <skills_dir>/<name>.md
 max_runs = 4                    # 1..64, runs in progress in all
 log_file = "dispatcher.log"     # optional; every log line is also appended here
@@ -102,6 +108,7 @@ timeout = 3600                  # 0.1..604800; the command's time limit
 max_parallel = 1                # 1..64; runs of this profile in progress at once
 output_limit = 1048576          # bytes, 1024..1073741824; the output file's cap
 env = { HARNESS_MODE = "plan" } # optional; names must not start with KABAN_
+inherit_env = ["SSH_AUTH_SOCK"] # optional; names passed on from your environment, not KABAN_*
 ```
 
 Rules worth knowing:
@@ -109,15 +116,17 @@ Rules worth knowing:
 - `actor` and each `reporter`: 1 to 100 characters on one line, no outer whitespace, no control characters; a `reporter` differs from `actor`.
 - `boards`: 1 to 100 distinct keys, each matching `[a-z][a-z0-9]{1,19}`. A named board that is not on the server is noted once per absence (`board.skipped` `board-missing`) and served once it exists.
 - `command`: 1 to 100 strings, never passed through a shell. The placeholders `{board}`, `{card}`, `{run}`, `{lane}`, `{run_dir}` and `{skill_file}` are filled in; `{{` and `}}` give literal braces; any other brace is an error. The program (the first element) must be found at start-up: a name without `/` on the `PATH` the command would get, or a path with `/`, relative to the configuration file's folder.
-- Token files hold exactly one token (`kaban_` and 64 lowercase hexadecimal characters) and at most one line break. A token-shaped text anywhere else in the configuration is an error. Tokens are sent over plain `http://` only to `127.0.0.1`, `localhost` or `[::1]`. A reporter's token must not be the dispatcher's.
+- Token files hold exactly one token (`kaban_` and 64 lowercase hexadecimal characters) and at most one line break. A token-shaped text anywhere else in the configuration is an error. The configuration file and every token file must be private to their owner (no read or write bits for group or others, `chmod 600`); otherwise the start is refused, naming the file. With a token file named, a plain `http://` address may only be `127.0.0.1` or `localhost`, as the Kaban client's rule says (`[::1]` is refused, and `http://localhost` is always reached at `127.0.0.1`); `https://` is not limited. A reporter's token must not be the dispatcher's. None of this protects a token from the command itself: see "The same-user limit" above.
 
-The `dispatcher.started` line carries `settings`: the whole configuration with every default filled in, paths absolute, token files as paths only.
+The `dispatcher.started` line carries `settings`: the whole configuration with every default filled in, paths absolute, token files as paths only, and each value of a profile's `env` written `"***"`.
+
+**One dispatcher per state folder.** At start it takes an exclusive lock on `<state_dir>/lock` and holds it until it exits; a second dispatcher on the same state folder exits with status 3 (`config.invalid`, `key` `state_dir`). `--check` takes no lock.
 
 ## What a started command gets
 
-Which cards: a card in a lane of kind `agent` whose `runner` equals a profile's name exactly, on a served board whose workflow lists the actor under `actors.dispatcher`, whose `run` is `null` (no run in this visit to the lane, whatever the outcome of an earlier one), that is not blocked (every card it depends on is in a `done` lane), whose skill file can be read, while a slot is free. Oldest first: by board key, then card number. A refused claim is logged and never sent again for that visit (except after `blocked`).
+Which cards: a card in a lane of kind `agent` whose `runner` equals a profile's name exactly, on a served board whose workflow lists the actor under `actors.dispatcher`, whose `run` is `null` (no run in this visit to the lane, whatever the outcome of an earlier one), that is not blocked (every card it depends on is in a `done` lane), whose skill file can be read, while a slot is free. Oldest first: by board key, then card number. A refused claim is logged and never sent again for that visit (except after `blocked`). A claim that gets no answer is sent once more; if that fails too, it is given up for that sweep (`claim.given-up`) and a later sweep tries again, adopting its own run of that visit if the server did record it.
 
-The command runs as the leader of a new process group, in the profile's `workdir` or else the run folder, with empty standard input. Its environment is the dispatcher's own without any `KABAN_*` variable, then the profile's `env`, then:
+The command runs as the leader of a new process group, in the profile's `workdir` or else the run folder, with empty standard input. Its environment is minimal: only `PATH`, `HOME`, `USER`, `LOGNAME`, `SHELL`, `LANG`, every `LC_*`, `TMPDIR` and `TERM` from the dispatcher's own environment where set, then each name in the profile's `inherit_env` that is set, then the profile's `env`, then:
 
 | Variable | Value |
 | --- | --- |
@@ -133,15 +142,15 @@ The command runs as the leader of a new process group, in the profile's `workdir
 
 These are the names the `kaban` command-line client reads, so an agent can run `kaban card show "$KABAN_CARD" --json` and `kaban run report "$KABAN_CARD" "$KABAN_RUN" done --note "..."` as it is.
 
-The run folder is `<state_dir>/runs/<board>/<card>/<run>-<claimed>/` (`<claimed>` written as `20261128T100000Z`), mode 0700, kept after the run. It holds `run.json` (the run as claimed), `card.json` (the card with its body), `skill.md` (the skill file's bytes, empty for a lane without a skill) and `output.log` (mode 0600): standard output and standard error together, up to `output_limit` bytes, then the line `[kaban-dispatcher: output truncated at <limit> bytes]`. The output is never copied onto the card or into the log. It is not filtered for tokens either: it stays in a folder only the user can read.
+The run folder is `<state_dir>/runs/<board>/<card>/<run>-<claimed>/` (`<claimed>` written as `20261128T100000Z`), mode 0700, kept after the run. It holds `run.json` (the run as claimed), `card.json` (the card with its body), `skill.md` (the skill file's bytes, empty for a lane without a skill) and `output.log` (mode 0600): standard output and standard error together, up to `output_limit` bytes, then (after a line feed when the kept bytes do not end with one) the line `[kaban-dispatcher: output truncated at <limit> bytes]`. Once the command has started, `process.json` (mode 0600) records its process group id (`pgid`) and its start time as the system reports it (`start_time`). The output is never copied onto the card or into the log. It is not filtered for tokens either: it stays in a folder only the user can read.
 
-The command reports its own outcome through Kaban. The dispatcher reports `failed` itself, with a note starting `kaban-dispatcher: `, when the command ends without an outcome (`exit status <n>`, `signal <NAME>`), runs past `timeout` (`time limit`), cannot be started (`could not be started`), when the dispatcher stops (`stopped`), and for its own open runs it does not hold (`restarted` at the start-up sweep, `lost track` later). Once a run has an outcome and its command has ended, it moves the card where the workflow's `outcomes` name, from a fresh read of the workflow, naming the run's `lane_revision`; with no lane named the card stays.
+The command reports its own outcome through Kaban. The dispatcher reports `failed` itself, with a note starting `kaban-dispatcher: `, when the command ends without an outcome (`exit status <n>`, `signal <NAME>`), runs past `timeout` (`time limit`), cannot be started (`could not be started`), when the dispatcher stops (`stopped`), for its own open runs it does not hold (`restarted` at the start-up sweep, `lost track` later), and after an error of its own while it held the run (`internal error`). A report the server refuses (403, 404) is logged once (`report.refused`) and never sent again; the card stays where it is. Once a run has an outcome and its command has ended, it moves the card where the workflow's `outcomes` name, from a fresh read of the workflow, naming the run's `lane_revision`; with no lane named the card stays. A 409 for a stale visit (its body holds `card`) is `move.skipped` `card-elsewhere`; any other refusal is `move.refused` with the server's `reason`, and the card stays.
 
-A command is ended with `SIGTERM` to its process group, then `SIGKILL` to the group if any process of it is left `kill_grace` seconds later. When a run ends while its command still runs (the agent reported, the owner ended it, the card was moved away), the command gets `exit_grace` seconds to exit by itself first. **Grandchildren that start their own session leave the process group and are not reached.** A dispatcher killed with `SIGKILL` leaves its commands running; the next start reports their runs `failed` (`restarted`), and the owner may have to end such a process by hand.
+A command is ended with `SIGTERM` to its process group, then `SIGKILL` to the group if any process of it is left `kill_grace` seconds later. When the command's first process exits and others of its group are left, the group is ended the same way (`command.group-ended`). When a run ends while its command still runs (the agent reported, the owner ended it, the card was moved away), the command gets `exit_grace` seconds to exit by itself first. **Grandchildren that start their own session leave the process group and are not reached.** A dispatcher killed with `SIGKILL` leaves its commands running until it is started again: the next start ends each command whose recorded process group id and start time still match (`command.stopping` `restarted`), then reports its run `failed` (`restarted`). A reused process id (another start time) is left alone. Without a next start, or for a grandchild in its own session, a process may have to be ended by hand.
 
 ## The log
 
-One JSON object per line on standard error, also appended to `log_file` when set. Every line has `at` (UTC, `YYYY-MM-DDTHH:MM:SS.mmmZ`), `level` (`info`, `warn`, `error`), `event`, `board`, `card`, `run` (or `null`) and `message` (text for people, not a contract), plus the keys of its event. Any `kaban_` followed by 64 hexadecimal characters is written `kaban_[hidden]`. A decision not to act (`card.skipped`, `claim.refused`) is written once per card, lane revision and reason.
+One JSON object per line on standard error, also appended to `log_file` when set. Every line has `at` (UTC, `YYYY-MM-DDTHH:MM:SS.mmmZ`), `level` (`info`, `warn`, `error`), `event`, `board`, `card`, `run` (or `null`) and `message` (text for people, not a contract), plus the keys of its event. Every character outside printable ASCII is written as a JSON `\u` escape, so a line is printable ASCII only, and nothing but such lines ever reaches standard error. Any `kaban_` followed by 64 hexadecimal characters is written `kaban_[hidden]`. If the log file cannot be written, one `log.file-failed` line goes to standard error and logging goes on there. A decision not to act (`card.skipped`, `claim.refused`) is written once per card, lane revision and reason.
 
 | Event | Level | Extra keys |
 | --- | --- | --- |
@@ -166,20 +175,24 @@ One JSON object per line on standard error, also appended to `log_file` when set
 | `command.started` | info | `pid`, `command`, `workdir`, `run_dir` |
 | `command.start-failed` | error | |
 | `run.running` | info | |
-| `command.stopping` | info | `reason` (`timeout`, `run-ended`, `dispatcher-stopping`) |
+| `command.stopping` | info | `reason` (`timeout`, `run-ended`, `dispatcher-stopping`, `restarted`), `pid` |
+| `command.group-ended` | info | `pid` |
 | `command.killed` | warn | |
 | `output.truncated` | info | `limit` |
 | `command.ended` | info | `exit_status`, `signal`, `seconds` |
 | `run.ended` | info | `state`, `end_reason`, `ended_by` |
-| `run.reported` | info | `state`, `reason` (`no-outcome`, `signal`, `timeout`, `start-failed`, `stopped`, `restarted`, `lost`) |
+| `run.reported` | info | `state`, `reason` (`no-outcome`, `signal`, `timeout`, `start-failed`, `stopped`, `restarted`, `lost`, `internal-error`) |
+| `run.internal-error` | error | `error_type`, `error` |
 | `report.refused` | info for `run-ended`, else warn | `status`, `reason` |
 | `run.unreported` | error | |
 | `card.moved` | info | `outcome`, `from`, `to` |
 | `move.skipped` | info | `outcome`, `reason` (`no-target`, `card-moved`, `card-elsewhere`, `board-deleted`) |
-| `move.refused` | warn | `outcome`, `to`, `status` |
+| `move.refused` | warn | `outcome`, `to`, `status`, `reason` (the server's, or `null`) |
 | `check.ok` | info | `subject` |
 | `check.problem` | error | `subject`, `lane`, `reason` (`not-dispatcher`, `skill-missing`) |
 | `check.note` | info | `subject`, `profile`, `reason` (`profile-unused`, `board-missing`) |
+| `claim.given-up` | warn | `lane`, `lane_revision` |
+| `log.file-failed` | error | `path` |
 
 ## Example profile for a real harness (untested)
 

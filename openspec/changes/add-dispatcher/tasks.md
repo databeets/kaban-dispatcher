@@ -68,6 +68,24 @@ A separate verifier writes the external black-box checks from the scenarios in `
 - [ ] 10.2 Add the optional end-to-end test against a real Kaban server started by the command in `KABAN_SERVER_CMD`, skipped when it is unset, covering one card from claim to the `done` move with identity off and once with identity on; verify it passes with a local Kaban checkout and is skipped without one
 - [x] 10.3 Run the quality gate and confirm that no file of the repository holds an absolute local path, a token, or a name of a person or employer (a test, excluding itself, greps the tracked files for `/Users/`, `/home/` and the token pattern); verify the gate passes
 
+## 11. Code review follow-up (spec amended in b6caa70)
+
+- [x] 11.1 A command left by a killed dispatcher: `process.json` (`pgid`, `start_time` from the system) in the run folder; at the start-up sweep a matching live group is ended (`command.stopping` `restarted`) before the run is reported, a reused process id is left alone; verify program tests for the record, the ending, and a reused id
+- [x] 11.2 One dispatcher per state directory: an exclusive lock on `<state_dir>/lock`, exit 3 with one `config.invalid` line (`key` `state_dir`), no lock for `--check`; verify a program test with two processes on one state directory and a check beside a running dispatcher
+- [x] 11.3 The same-user limit: configuration and token files with group or other bits refused (exit 3), every profile `env` value `"***"` in `settings`, and the README section saying `not a security boundary`; verify unit and program tests
+- [x] 11.4 A minimal environment for the command and the profile key `inherit_env`; verify the exact set of names a command sees against a dispatcher started with extra secrets in its environment
+- [x] 11.5 A claim given up after two passing troubles: one `claim.given-up` line, a later sweep claims again, its own recorded `claimed` run is adopted and skipped by the lost-run rule; verify both program tests
+- [x] 11.6 The outcome move's 409: `card-elsewhere` only for a stale visit (body with `card`, or `reason` `lane-revision`), else `move.refused` with `reason`; verify tests for each kind of 409
+- [x] 11.7 An unexpected error in a held run: one `run.internal-error` line, the command ended as on a stop, the run reported `failed` (`internal-error`); unhandled loop errors stop the program with JSON lines only; verify a program test
+- [x] 11.8 A refused report (403, 404): one `report.refused` line at `warn`, not sent again, never reported again in this life, no effect on a clean stop's exit status; verify a program test
+- [x] 11.9 ASCII log lines (`ensure_ascii`), and no raw control, separator or direction characters in any file; verify a program test and the repository test
+- [x] 11.10 Only a 404 means a board is gone; any other refused read is passing trouble; verify a program test with a refused workflow read
+- [x] 11.11 The Kaban client's token address rule (`[::1]` refused, `localhost` reached at 127.0.0.1); verify unit and program tests
+- [x] 11.12 A log file that cannot be written: one `log.file-failed` line (`path`) on standard error, logging goes on; verify a program test with a folder in its place
+- [x] 11.13 Development tools at the server project's ranges and `exclude-newer` date; verify a test that reads `pyproject.toml`
+- [x] 11.14 Processes left in the command's group after it exits are ended, with one `command.group-ended` line; verify a program test
+- [x] 11.15 The quality gate passes on the final tree
+
 ## Workflow follow-up
 
 - The verifier writes the black-box checks for the seven specs in the checks repository and runs them against the build.
