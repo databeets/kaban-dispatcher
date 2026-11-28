@@ -6,6 +6,7 @@ import ctypes
 import json
 import os
 import signal
+import stat
 import struct
 import subprocess
 import sys
@@ -17,7 +18,6 @@ from pathlib import Path
 from kaban_dispatcher.adapters.base import ExitInfo
 
 _CHUNK = 64 * 1024
-RECORD = "process.json"
 
 
 def start_time(pid: int) -> str | None:
@@ -82,22 +82,38 @@ def _ps_start_time(pid: int) -> str | None:
     return text if done.returncode == 0 and text else None
 
 
-def write_record(run_dir: Path, pgid: int, started: str) -> None:
-    """Record the command's process group and its start time in the run folder."""
+def write_record(path: Path, pgid: int, started: str) -> None:
+    """Record the command's process group and start time (mode 0600).
+
+    The folder of the records is made (mode 0700) when it is missing.
+    """
+    with contextlib.suppress(FileExistsError):
+        os.mkdir(path.parent, 0o700)
     data = json.dumps({"pgid": pgid, "start_time": started}).encode()
-    fd = os.open(run_dir / RECORD, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW
+    fd = os.open(path, flags, 0o600)
     try:
+        os.fchmod(fd, 0o600)
         os.write(fd, data)
     finally:
         os.close(fd)
 
 
-def read_record(run_dir: Path) -> tuple[int, str] | None:
+def read_record(path: Path) -> tuple[int, str] | None:
+    """The recorded process group and start time, read without following a link."""
     try:
-        data = json.loads((run_dir / RECORD).read_text())
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except OSError:
+        return None
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            return None
+        data = json.loads(os.read(fd, 4096))
         pgid, started = data["pgid"], data["start_time"]
     except OSError, ValueError, KeyError, TypeError:
         return None
+    finally:
+        os.close(fd)
     if type(pgid) is not int or pgid <= 1 or not isinstance(started, str):
         return None
     if not started:
@@ -194,11 +210,18 @@ class Process:
         output: Path,
         output_limit: int,
         on_truncated: Callable[[], None],
+        on_started: Callable[[int], None] = lambda pid: None,
     ) -> Process:
-        """Start the command; raise `OSError` when it cannot start."""
+        """Start the command; raise `OSError` when it cannot start.
+
+        `on_started(pid)` runs at once once the process exists (to record it).
+        From the process's start until it is returned, nothing can interrupt this
+        without the process being ended: the spawn is shielded from cancellation,
+        and what follows it does not wait for anything.
+        """
         read_fd, write_fd = os.pipe()
-        try:
-            proc = await asyncio.create_subprocess_exec(
+        spawn = asyncio.ensure_future(
+            asyncio.create_subprocess_exec(
                 *argv,
                 cwd=cwd,
                 env=dict(env),
@@ -207,22 +230,40 @@ class Process:
                 stderr=write_fd,
                 start_new_session=True,
             )
+        )
+        cancelled = False
+        while not spawn.done():
+            try:
+                await asyncio.wait({spawn})
+            except asyncio.CancelledError:
+                cancelled = True  # let the spawn finish, then end what it started
+        os.close(write_fd)
+        try:
+            proc = spawn.result()
         except BaseException:
             os.close(read_fd)
-            os.close(write_fd)
+            if cancelled:
+                raise asyncio.CancelledError() from None
             raise
-        os.close(write_fd)
-        started = time.monotonic()
-        process = cls(proc, started)
+        try:
+            if cancelled:
+                raise asyncio.CancelledError()
+            process = cls(proc, time.monotonic())
+            on_started(proc.pid)
 
-        def reader() -> None:
-            try:
-                copy_output(read_fd, output, output_limit, on_truncated)
-            finally:
-                process._output_done.set()
+            def reader() -> None:
+                try:
+                    copy_output(read_fd, output, output_limit, on_truncated)
+                finally:
+                    process._output_done.set()
 
-        threading.Thread(target=reader, daemon=True).start()
-        return process
+            threading.Thread(target=reader, daemon=True).start()
+            return process
+        except BaseException:
+            with contextlib.suppress(ProcessLookupError, PermissionError):
+                os.killpg(proc.pid, signal.SIGKILL)
+            os.close(read_fd)
+            raise
 
     async def wait(self) -> ExitInfo:
         returncode = await self._proc.wait()

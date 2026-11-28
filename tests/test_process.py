@@ -21,7 +21,7 @@ def started(
 ) -> tuple[Standin, Path, io.StringIO, Callable[[], Awaitable[CommandHandle]]]:
     standin = Standin(tmp_path)
     run_dir = tmp_path / "run"
-    create_run_dir(run_dir, {"id": "r1"}, {"id": "task-0007"}, b"")
+    create_run_dir(tmp_path, run_dir, {"id": "r1"}, {"id": "task-0007"}, b"")
     env = {"STANDIN_DIR": str(standin.record), "STANDIN_PLAN": plan}
     stream = io.StringIO()
     adapter = CommandAdapter(Log(stream), tmp_path, dict(os.environ))

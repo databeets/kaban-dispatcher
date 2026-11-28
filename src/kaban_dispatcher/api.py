@@ -165,6 +165,8 @@ class KabanApi:
             if self._on_token_refused is not None:
                 self._on_token_refused(method, path)
             raise TokenRefused(method, path, 401, "token refused")
+        if status in (408, 429) or status >= 500:  # come back later: passing trouble
+            raise Transient(method, path, status, f"answered {status}")
         if not isinstance(answer, dict):
             raise Transient(method, path, status, "the answer is not a JSON object")
         if 200 <= status < 300:

@@ -1,5 +1,6 @@
 """The move for each outcome, and the refusals on the way."""
 
+import threading
 import time
 
 from tests.conftest import Folder, wait_for
@@ -111,23 +112,23 @@ def test_done_reported_while_no_dispatcher_ran(
 def test_owner_and_dispatcher_end_the_same_run(
     build: FakeKaban, folder: Folder
 ) -> None:
-    exited = folder.path / "exited"
+    received = threading.Event()
 
     def hook(request: Request) -> Delay | None:
         body = request.body if isinstance(request.body, dict) else {}
         if request.path.endswith("/report") and body.get("state") == "failed":
+            received.set()  # the relay has the dispatcher's report and holds it
             return Delay(2)
         return None
 
     build.hook = hook
-    # A time limit above the 2 s hold, so a busy machine does not time it out.
-    program = started(
-        folder, plan=f"touch:{exited};exit:3", timing={"request_timeout": 3}
-    )
+    program = started(folder, plan="exit:3", timing={"request_timeout": 5})
     card = build.card_in("build", "work")
-    wait_for(exited.exists)
+    start = wait_for(lambda: folder.standin.start_of(card))
+    assert received.wait(timeout=10)
     exit_at = time.monotonic()
     build.report("build", card, "r1", "failed", actor="owner", note="Stop.")
+    assert start is not None
     line = program.wait_line("report.refused", card=card, timeout=5)
     assert (line["status"], line["reason"]) == (409, "run-ended")
     wait_for(lambda: build.card_lane("build", card) == "broken", timeout=5)

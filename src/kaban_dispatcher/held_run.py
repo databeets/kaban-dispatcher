@@ -1,17 +1,19 @@
 """The life of one run the dispatcher holds: prepare, start, watch, report, move."""
 
 import asyncio
+import contextlib
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
 from kaban_dispatcher.adapters.base import ExitInfo, Handle, RunContext, StartFailed
 from kaban_dispatcher.config import Profile
-from kaban_dispatcher.errors import Refused, TokenRefused, Transient
+from kaban_dispatcher.errors import ReadRefused, Refused, TokenRefused, Transient
 from kaban_dispatcher.model import Run
 from kaban_dispatcher.outcomes import ended_from_run, log_run_ended, outcome_move
-from kaban_dispatcher.rundir import create_run_dir, run_dir_path
+from kaban_dispatcher.rundir import create_run_dir, process_record_path, run_dir_path
 from kaban_dispatcher.services import Services, Where
 
 NOTE_PREFIX = "kaban-dispatcher: "
@@ -65,6 +67,15 @@ RESTARTED = Cause(
     f"{NOTE_PREFIX}the dispatcher restarted; this run's command is no longer watched.",
 )
 LOST = Cause("lost", f"{NOTE_PREFIX}the dispatcher lost track of this run.")
+
+
+def cause_read_refused(status: int | None) -> Cause:
+    return Cause(
+        "read-refused",
+        f"{NOTE_PREFIX}the server refused a read this run needed (status {status}).",
+    )
+
+
 INTERNAL = Cause(
     "internal-error",
     f"{NOTE_PREFIX}the dispatcher had an internal error while handling this run.",
@@ -91,12 +102,9 @@ async def report_failed(
     need_read = read_first
     while True:
         if need_read:
-            try:
-                run = await services.retry(
-                    lambda: api.run(board, card, run_id), read=True, **where
-                )
-            except Refused:
-                return None
+            run = await services.read(lambda: api.run(board, card, run_id), **where)
+            if run is None:
+                return None  # 404: the board or card is gone
             if not run.open:
                 return run
         try:
@@ -176,27 +184,41 @@ class HeldRun:
             await self._life()
         except TokenRefused:
             pass
+        except ReadRefused as refused:  # logged as request.failed already
+            await self._give_up(cause_read_refused(refused.status), read_first=False)
         except Exception as error:  # any unexpected error ends the run, not the program
-            await self._internal_error(error)
+            self.services.log.emit(
+                "run.internal-error",
+                "internal error while handling the run",
+                error_type=type(error).__name__,
+                error=str(error),
+                **self._where(),
+            )
+            await self._give_up(INTERNAL, read_first=True)
         finally:
+            self._forget_record()
             self._on_done(self)
 
-    async def _internal_error(self, error: Exception) -> None:
-        """Log it as one line, end the command as for a stop, report `failed`."""
+    def record_path(self) -> Path:
+        state_dir = self.services.settings.state_dir
+        return process_record_path(state_dir, self.board, self.card, self.run_id)
+
+    def _forget_record(self) -> None:
+        """The run's handling ends: its process record goes, unless it still runs."""
+        if self.handle is not None and self.handle.alive():
+            return  # a stop deadline passed: the next start may still end it
+        with contextlib.suppress(OSError):
+            self.record_path().unlink()
+
+    async def _give_up(self, cause: Cause, *, read_first: bool) -> None:
+        """End the command as for a stop, and report the run `failed`."""
         services = self.services
-        services.log.emit(
-            "run.internal-error",
-            "internal error while handling the run",
-            error_type=type(error).__name__,
-            error=str(error),
-            **self._where(),
-        )
         try:
             handle = self.handle
             if handle is not None and handle.alive():
                 services.log.emit(
                     "command.stopping",
-                    "ending the command after an internal error, as on a stop",
+                    "ending the command, as on a stop",
                     reason="dispatcher-stopping",
                     pid=handle.pid,
                     **self._where(),
@@ -205,9 +227,17 @@ class HeldRun:
             if self.board_gone:
                 self.settled = True
                 return
-            final = await report_failed(
-                services, self.board, self.card, self.run_id, INTERNAL, read_first=True
-            )
+            try:
+                final = await report_failed(
+                    services,
+                    self.board,
+                    self.card,
+                    self.run_id,
+                    cause,
+                    read_first=read_first,
+                )
+            except ReadRefused:
+                final = None
             self.settled = True
             if final is not None:
                 ended = ended_from_run(final)
@@ -239,7 +269,13 @@ class HeldRun:
         )
         if card_json is not None and not services.stop.stopping:
             try:
-                create_run_dir(run_dir, self.run.raw, card_json, self.skill_text)
+                create_run_dir(
+                    services.settings.state_dir,
+                    run_dir,
+                    self.run.raw,
+                    card_json,
+                    self.skill_text,
+                )
             except OSError as error:
                 reason = error.strerror or str(error)
                 cause = cause_start_failed(reason[:200])
@@ -275,12 +311,10 @@ class HeldRun:
 
     async def _read_card(self) -> dict[str, Any] | None:
         api = self.services.api
-        try:
-            return await self.services.retry(
-                lambda: api.card(self.board, self.card), read=True, **self._where()
-            )
-        except Refused:  # 404: the board (or its card) is gone
-            return None
+        # None for a 404: the board (or its card) is gone.
+        return await self.services.read(
+            lambda: api.card(self.board, self.card), **self._where()
+        )
 
     async def _start_and_watch(self, card_json: dict[str, Any], run_dir: Any) -> Cause:
         services = self.services
@@ -298,6 +332,7 @@ class HeldRun:
             run_dir=run_dir,
             server_url=services.settings.server.base_url,
             reporter_token=services.secrets.reporter_tokens.get(self.profile.name),
+            process_record=self.record_path(),
         )
         try:
             handle = await services.adapter.start(ctx)

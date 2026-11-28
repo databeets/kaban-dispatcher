@@ -11,7 +11,13 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
-from kaban_dispatcher.tokens import TokenFileError, holds_token, read_token_file
+from kaban_dispatcher.tokens import (
+    PrivateFileError,
+    TokenFileError,
+    holds_token,
+    read_private_file,
+    read_token_file,
+)
 
 DEFAULT_CONFIG_FILE = "kaban-dispatcher.toml"
 PLACEHOLDERS = ("board", "card", "run", "lane", "run_dir", "skill_file")
@@ -25,8 +31,6 @@ _SERVER_URL = re.compile(
 # Plain http:// carries a token only to these hosts, as the Kaban client's rule says;
 # `localhost` is reached at 127.0.0.1 and `[::1]` is refused like any other host.
 _SAFE_HTTP_HOSTS = ("127.0.0.1", "localhost")
-# Group and others may neither read nor write the configuration or a token file.
-_SHARED_BITS = 0o066
 _LINE_BREAKS = ("\n", "\r", "\u2028", "\u2029", "\x0b", "\x0c", "\x85")
 
 
@@ -283,30 +287,16 @@ def _scan_for_tokens(value: Any, path: str) -> None:
             _scan_for_tokens(item, key_path(path, index))
 
 
-def check_private(key: str | None, path: Path) -> None:
-    """Refuse a file that group or others may read or write, naming it."""
-    try:
-        mode = path.stat().st_mode
-    except OSError:
-        return  # reading it reports the problem
-    if mode & _SHARED_BITS:
-        where = f"{key}: " if key else ""
-        raise ConfigError(
-            key,
-            f"{where}{path} may be read or written by group or others; "
-            "allow only its owner (chmod 600)",
-        )
+_MAX_CONFIG_BYTES = 16 * 1024 * 1024
 
 
 def _parse_file(path: Path) -> dict[str, Any]:
-    check_private(None, path)
     try:
-        raw = path.read_bytes()
-    except OSError as error:
-        reason = error.strerror or type(error).__name__
-        raise ConfigError(
-            None, f"cannot read the configuration file {path}: {reason}"
-        ) from None
+        raw = read_private_file(path, _MAX_CONFIG_BYTES)
+    except PrivateFileError as error:
+        raise ConfigError(None, f"the configuration file: {error}") from None
+    if len(raw) > _MAX_CONFIG_BYTES:
+        raise ConfigError(None, f"the configuration file {path} is too large")
     try:
         text = raw.decode("utf-8")
     except UnicodeDecodeError:
@@ -548,7 +538,6 @@ def _read_tokens(settings: Settings) -> Secrets:
 
 
 def _token(key: str, path: Path) -> str:
-    check_private(key, path)
     try:
         return read_token_file(path)
     except TokenFileError as error:

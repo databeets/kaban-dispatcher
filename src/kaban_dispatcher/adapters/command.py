@@ -1,7 +1,6 @@
 """The command adapter: the profile's argument list, started without a shell."""
 
 import asyncio
-import contextlib
 import os
 import shutil
 import signal
@@ -159,6 +158,25 @@ class CommandAdapter:
                 limit=ctx.profile.output_limit,
             )
 
+        def record(pid: int) -> None:
+            """Write the process record at once; a failure is logged, not fatal."""
+            if ctx.process_record is None:
+                return
+            started = start_time(pid)
+            try:
+                if started is None:
+                    raise OSError("the process's start time could not be read")
+                write_record(ctx.process_record, pid, started)
+            except OSError as error:
+                self._log.emit(
+                    "command.record-failed",
+                    f"the process record {ctx.process_record} could not be written "
+                    f"({error.strerror or error})",
+                    board=ctx.board,
+                    card=ctx.card,
+                    run=ctx.run,
+                )
+
         try:
             process = await Process.start(
                 argv,
@@ -167,14 +185,11 @@ class CommandAdapter:
                 ctx.run_dir / "output.log",
                 ctx.profile.output_limit,
                 truncated,
+                on_started=record,
             )
         except OSError as error:
             reason = error.strerror or str(error) or type(error).__name__
             raise StartFailed(hide_tokens(reason)[:200]) from None
-        started = await asyncio.to_thread(start_time, process.pid)
-        if started is not None:
-            with contextlib.suppress(OSError):
-                write_record(ctx.run_dir, process.pid, started)
         self._log.emit(
             "command.started",
             f"started {argv[0]}",
@@ -188,14 +203,19 @@ class CommandAdapter:
         )
         return CommandHandle(process, kill_wait=1.0)
 
-    async def leftover(self, run_dir: Path) -> int | None:
-        record = read_record(run_dir)
-        if record is None:
+    async def leftover(self, record: Path) -> int | None:
+        found = read_record(record)
+        if found is None:
             return None
-        pgid, started = record
+        pgid, started = found
         if not group_alive(pgid):
             return None
-        if await asyncio.to_thread(start_time, pgid) != started:
+        now = await asyncio.to_thread(start_time, pgid)
+        if now is None:
+            # No process has the id, but its group has members: an id is not
+            # given to a new process while a group of that id exists.
+            return pgid
+        if now != started:
             return None  # the id was reused: someone else's process
         return pgid
 

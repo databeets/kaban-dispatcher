@@ -1,6 +1,7 @@
 """The dispatcher: events, sweeps, claims, slots, held runs, catch-up and lost runs."""
 
 import asyncio
+import contextlib
 import os
 import stat
 import time
@@ -8,7 +9,7 @@ from collections.abc import Coroutine
 from pathlib import Path
 from typing import Any
 
-from kaban_dispatcher.errors import Refused, TokenRefused, Transient
+from kaban_dispatcher.errors import ReadRefused, Refused, TokenRefused, Transient
 from kaban_dispatcher.held_run import LOST, RESTARTED, Cause, HeldRun, report_failed
 from kaban_dispatcher.model import (
     OPEN_STATES,
@@ -37,7 +38,7 @@ from kaban_dispatcher.rules import (
     safe_skill_name,
     served_lane,
 )
-from kaban_dispatcher.rundir import run_dir_path
+from kaban_dispatcher.rundir import process_record_path
 from kaban_dispatcher.services import Services, Where
 from kaban_dispatcher.stream import StreamSupervisor
 
@@ -369,8 +370,9 @@ class Dispatcher:
             raise _SweepFailed() from None
         except Refused as refused:
             if refused.status != 404:
+                # Refused, not passing trouble: this sweep moves on to the next board.
                 self.s.request_failed(refused, None, board=board)
-                raise _SweepFailed() from None
+                return 0
             if self.s.settings.serves_board(board):
                 self._board_missing(board)
             return 0
@@ -413,38 +415,50 @@ class Dispatcher:
                 continue
             self.lost_reported.add(run_key)
             self.caught_up.add(run_key)
-            self._spawn_work(
-                self._report_lost(board, card.id, run.id, run.claimed, cause)
-            )
+            self._spawn_work(self._report_lost(board, card.id, run.id, cause))
 
-    async def _report_lost(
-        self, board: str, card: str, run: str, claimed: str, cause: Cause
-    ) -> None:
-        if cause is RESTARTED:
-            await self._end_leftover(board, card, run, claimed)
-        final = await report_failed(self.s, board, card, run, cause, read_first=False)
+    async def _report_lost(self, board: str, card: str, run: str, cause: Cause) -> None:
+        # Whatever sweep finds the run: a command left by a killed dispatcher is
+        # ended before its run is reported.
+        await self._end_leftover(board, card, run, cause.reason)
+        try:
+            final = await report_failed(
+                self.s, board, card, run, cause, read_first=False
+            )
+        except ReadRefused:
+            self.lost_reported.discard((board, card, run))  # the next sweep tries again
+            self.caught_up.discard((board, card, run))
+            return
         if final is None:
             return
         ended = ended_from_run(final)
         log_run_ended(self.s, ended)
         await outcome_move(self.s, ended, lambda: board in self.dropped)
 
-    async def _end_leftover(
-        self, board: str, card: str, run: str, claimed: str
-    ) -> None:
-        """End the command an earlier, killed dispatcher left running for a run."""
+    async def _end_leftover(self, board: str, card: str, run: str, reason: str) -> None:
+        """End the command an earlier, killed dispatcher left running for a run.
+
+        `reason` is `restarted` at the start-up sweep, `lost` at a later one. The
+        record is removed afterwards: the run's handling ends here.
+        """
         try:
-            run_dir = run_dir_path(self.s.settings.state_dir, board, card, run, claimed)
+            record = process_record_path(self.s.settings.state_dir, board, card, run)
         except OSError:
             return
-        pgid = await self.s.adapter.leftover(run_dir)
-        if pgid is None:
-            return
+        pgid = await self.s.adapter.leftover(record)
+        if pgid is not None:
+            await self._end_group(board, card, run, reason, pgid)
+        with contextlib.suppress(OSError):
+            record.unlink()
+
+    async def _end_group(
+        self, board: str, card: str, run: str, reason: str, pgid: int
+    ) -> None:
         where: Where = {"board": board, "card": card, "run": run}
         self.s.log.emit(
             "command.stopping",
             "ending the command an earlier dispatcher left running",
-            reason="restarted",
+            reason=reason,
             pid=pgid,
             **where,
         )
@@ -473,11 +487,9 @@ class Dispatcher:
             if refused.status == 404:
                 self._board_missing(board)
                 return None
-            self.s.request_failed(refused, None, board=board)  # passing trouble
-            if failing:
-                raise Transient(
-                    refused.method, refused.path, refused.status, "refused"
-                ) from None
+            # Refused, not passing trouble: logged, and the board waits for the
+            # next sweep.
+            self.s.request_failed(refused, None, board=board)
             return None
         self.workflows[board] = workflow
         return workflow
@@ -591,16 +603,13 @@ class Dispatcher:
     ) -> None:
         api = self.s.api
         try:
-            run = await self.s.retry(
-                lambda: api.run(board, card, run_id),
-                board=board,
-                card=card,
-                run=run_id,
-                read=True,
+            run = await self.s.read(
+                lambda: api.run(board, card, run_id), board=board, card=card, run=run_id
             )
-        except Refused:
+        except ReadRefused:
+            self.caught_up.discard((board, card, run_id))  # the next sweep tries again
             return
-        if board in self.dropped:
+        if run is None or board in self.dropped:
             return
         ended: Ended = ended_from_run(run, lane_revision=revision)
         log_run_ended(self.s, ended)
@@ -722,14 +731,10 @@ class Dispatcher:
         """Read its own claimed run whose claim answer was lost."""
         api = self.s.api
         try:
-            return await self.s.retry(
-                lambda: api.run(board, card, run_id),
-                board=board,
-                card=card,
-                run=run_id,
-                read=True,
+            return await self.s.read(
+                lambda: api.run(board, card, run_id), board=board, card=card, run=run_id
             )
-        except Refused:
+        except ReadRefused:
             return None
 
     def _own_claimed_run(self, error: Refused) -> str | None:

@@ -55,6 +55,7 @@ EVENTS: dict[str, tuple[str, tuple[str, ...]]] = {
     "log.file-failed": ("error", ("path",)),
     "claim.given-up": ("warn", ("lane", "lane_revision")),
     "command.group-ended": ("info", ("pid",)),
+    "command.record-failed": ("warn", ()),
     "run.internal-error": ("error", ("error_type", "error")),
 }
 

@@ -16,6 +16,8 @@ input, the run folder's files and every signal it receives into the folder named
     touch:<path>              create a file
     title:<text>              edit its card's title through the Kaban API
     marker                    write a marker text that is in no configuration
+    wipe-cwd                  delete everything in its working directory
+    usr1-exit                 exit 0 when it receives SIGUSR1
 """
 
 import time
@@ -128,6 +130,16 @@ def step(action: str, value: str) -> None:
             time.sleep(0.05)
     elif action == "touch":
         Path(value).write_text("")
+    elif action == "wipe-cwd":
+        import shutil
+
+        for entry in Path.cwd().iterdir():
+            if entry.is_dir() and not entry.is_symlink():
+                shutil.rmtree(entry)
+            else:
+                entry.unlink()
+    elif action == "usr1-exit":
+        signal.signal(signal.SIGUSR1, lambda number, frame: os._exit(0))
     elif action == "marker":
         print("secret-output-" + "marker", flush=True)
     elif action == "title":

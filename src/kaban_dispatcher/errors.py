@@ -35,5 +35,14 @@ class Refused(RequestError):
         return reason if isinstance(reason, str) else None
 
 
+class ReadRefused(Exception):
+    """A read the server refused with a status that is not passing trouble (not
+    404, which has its own meanings). It was logged once and is not retried."""
+
+    def __init__(self, error: Refused) -> None:
+        super().__init__(f"{error.method} {error.path}: refused with {error.status}")
+        self.status = error.status
+
+
 class Malformed(ValueError):
     """An answer without the keys the dispatcher reads; the API makes it `Transient`."""

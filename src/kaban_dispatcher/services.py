@@ -10,7 +10,7 @@ from kaban_dispatcher.adapters.base import Adapter
 from kaban_dispatcher.api import KabanApi
 from kaban_dispatcher.backoff import Backoff
 from kaban_dispatcher.config import Secrets, Settings
-from kaban_dispatcher.errors import Refused, RequestError, Transient
+from kaban_dispatcher.errors import ReadRefused, Refused, RequestError, Transient
 from kaban_dispatcher.log import Log
 
 
@@ -82,26 +82,37 @@ class Services:
         board: str | None = None,
         card: str | None = None,
         run: str | None = None,
-        read: bool = False,
     ) -> T:
-        """Try until answered, waiting the retry delays after passing trouble.
-
-        With `read`, a refusal other than 404 is passing trouble too: only a 404
-        means that what was read is gone.
-        """
+        """Try until answered, waiting the retry delays after passing trouble."""
         backoff = self.backoff()
         while True:
             try:
                 return await attempt()
             except Transient as error:
-                failure: RequestError = error
-            except Refused as error:
-                if not read or error.status == 404:
-                    raise
-                failure = error
-            delay = backoff.next()
-            self.request_failed(failure, delay, board=board, card=card, run=run)
-            await asyncio.sleep(delay)
+                delay = backoff.next()
+                self.request_failed(error, delay, board=board, card=card, run=run)
+                await asyncio.sleep(delay)
+
+    async def read[T](
+        self,
+        attempt: Callable[[], Awaitable[T]],
+        *,
+        board: str | None = None,
+        card: str | None = None,
+        run: str | None = None,
+    ) -> T | None:
+        """A read: retried on passing trouble, None for a 404 (gone).
+
+        Any other refusal is logged once as `request.failed` and raised as
+        `ReadRefused`: it is not retried within this step.
+        """
+        try:
+            return await self.retry(attempt, board=board, card=card, run=run)
+        except Refused as error:
+            if error.status == 404:
+                return None
+            self.request_failed(error, None, board=board, card=card, run=run)
+            raise ReadRefused(error) from None
 
     def seconds_left(self) -> float | None:
         """Seconds to the stop deadline, or None when no stop was asked for."""

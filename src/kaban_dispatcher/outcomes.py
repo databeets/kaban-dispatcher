@@ -3,7 +3,7 @@
 from collections.abc import Callable
 from dataclasses import dataclass
 
-from kaban_dispatcher.errors import Refused, TokenRefused
+from kaban_dispatcher.errors import ReadRefused, Refused, TokenRefused
 from kaban_dispatcher.model import Run
 from kaban_dispatcher.services import Services, Where
 
@@ -95,13 +95,13 @@ async def outcome_move(
     api = services.api
     where: Where = {"board": ended.board, "card": ended.card, "run": ended.run}
     try:
-        workflow = await services.retry(
-            lambda: api.workflow(ended.board), read=True, **where
-        )
-    except Refused as error:
-        _refused(services, ended, None, error.status or 0)
-        return
+        workflow = await services.read(lambda: api.workflow(ended.board), **where)
+    except ReadRefused:
+        return  # logged as request.failed; the move is not made
     except TokenRefused:
+        return
+    if workflow is None:
+        _refused(services, ended, None, 404)
         return
     if board_gone():
         _skipped(services, ended, "board-deleted", "the board was deleted; no move")

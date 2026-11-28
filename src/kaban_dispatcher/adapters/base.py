@@ -40,6 +40,7 @@ class RunContext:
     run_dir: Path
     server_url: str
     reporter_token: str | None
+    process_record: Path | None = None  # where the started process is recorded
 
     @property
     def skill_file(self) -> Path:
@@ -78,7 +79,7 @@ class Adapter(Protocol):
         """Start the harness for a run; raise `StartFailed` when it cannot start."""
         ...
 
-    async def leftover(self, run_dir: Path) -> int | None:
+    async def leftover(self, record: Path) -> int | None:
         """The process group an earlier dispatcher left running for a run, if any.
 
         Only one whose recorded process is alive with the recorded start time; a

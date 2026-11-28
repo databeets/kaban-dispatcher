@@ -18,12 +18,17 @@ from tests.test_stop import running
 # -- 1. a command left by a killed dispatcher ---------------------------------
 
 
+def record_of(folder: Folder, card: str, run: str = "r1") -> Path:
+    return folder.path / "state" / "processes" / f"build-{card}-{run}.json"
+
+
 def test_the_process_is_recorded(build: FakeKaban, folder: Folder) -> None:
     program = started(folder)
-    _card, start = running(build, folder, program)
-    record = Path(start["env"]["KABAN_RUN_DIR"]) / "process.json"
+    card, start = running(build, folder, program)
+    record = record_of(folder, card)
     wait_for(record.exists)
     assert stat.S_IMODE(record.stat().st_mode) == 0o600
+    assert not (Path(start["env"]["KABAN_RUN_DIR"]) / "process.json").exists()
     data = json.loads(record.read_text())
     assert data["pgid"] == start["pgid"]
     assert isinstance(data["start_time"], str) and data["start_time"]
@@ -34,7 +39,7 @@ def test_the_old_command_is_ended_at_the_next_start(
 ) -> None:
     program = started(folder)
     card, start = running(build, folder, program)
-    wait_for((Path(start["env"]["KABAN_RUN_DIR"]) / "process.json").exists)
+    wait_for(record_of(folder, card).exists)
     program.signal(signal.SIGKILL)
     program.wait(timeout=5)
     assert group_alive(start["pgid"])
@@ -58,7 +63,7 @@ def test_the_old_command_is_ended_at_the_next_start(
 def test_a_reused_process_id_is_left_alone(build: FakeKaban, folder: Folder) -> None:
     program = started(folder)
     card, start = running(build, folder, program)
-    record = Path(start["env"]["KABAN_RUN_DIR"]) / "process.json"
+    record = record_of(folder, card)
     wait_for(record.exists)
     program.signal(signal.SIGKILL)
     program.wait(timeout=5)

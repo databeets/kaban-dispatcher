@@ -109,7 +109,7 @@ def test_run_folder_path_modes_and_files(tmp_path: Path) -> None:
     assert path == tmp_path / "runs" / "build" / "task-0007" / "r1-20261128T100000Z"
     run_json = {"id": "r1", "state": "claimed"}
     card_json = {"id": "task-0007", "lane": "work", "body": "Steps"}
-    create_run_dir(path, run_json, card_json, b"Do the work.\n")
+    create_run_dir(tmp_path, path, run_json, card_json, b"Do the work.\n")
     assert stat.S_IMODE(path.stat().st_mode) == 0o700
     for name in ("run.json", "card.json", "skill.md", "output.log"):
         assert stat.S_IMODE((path / name).stat().st_mode) == 0o600
@@ -121,7 +121,7 @@ def test_run_folder_path_modes_and_files(tmp_path: Path) -> None:
 
 def test_empty_skill_file(tmp_path: Path) -> None:
     path = run_dir_path(tmp_path, "build", "task-0007", "r1", "2026-11-28T10:00:00Z")
-    create_run_dir(path, {}, {}, b"")
+    create_run_dir(tmp_path, path, {}, {}, b"")
     assert (path / "skill.md").read_bytes() == b""
 
 

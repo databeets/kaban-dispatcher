@@ -137,7 +137,14 @@ def program() -> list[str]:
 class Program:
     """`kaban-dispatcher` run as a process, its standard error kept in a file."""
 
-    def __init__(self, args: list[str], cwd: Path, env: dict[str, str], name: str):
+    def __init__(
+        self,
+        args: list[str],
+        cwd: Path,
+        env: dict[str, str],
+        name: str,
+        umask: int = -1,
+    ):
         self.err_path = cwd / f"{name}.stderr"
         self.out_path = cwd / f"{name}.stdout"
         self._err = self.err_path.open("wb")
@@ -149,6 +156,7 @@ class Program:
             stdin=subprocess.DEVNULL,
             stdout=self._out,
             stderr=self._err,
+            umask=umask,
         )
         self.pid = self.proc.pid
         self.started = time.monotonic()
@@ -248,6 +256,7 @@ class Folder:
         env: dict[str, str] | None = None,
         cwd: Path | None = None,
         name: str = "dispatcher",
+        umask: int = -1,
     ) -> Program:
         """Start the program; `config` None gives no `--config` option at all."""
         argv = list(args)
@@ -259,13 +268,32 @@ class Folder:
             if not key.startswith("KABAN_")
         }
         environment.update(env or {})
-        started = Program(argv, cwd or self.path, environment, name)
+        started = Program(argv, cwd or self.path, environment, name, umask)
         self.programs.append(started)
         return started
 
     def stop_all(self) -> None:
         for started in self.programs:
             started.stop()
+
+
+def end_stand_ins(root: Path) -> None:
+    """End every stand-in group and child a test started under `root`."""
+    for record in root.rglob("start-*.json"):
+        with contextlib.suppress(ValueError, KeyError, OSError):
+            pgid = json.loads(record.read_text())["pgid"]
+            if group_alive(pgid):
+                os.killpg(pgid, signal.SIGKILL)
+    for child in root.rglob("child-*.txt"):
+        with contextlib.suppress(ProcessLookupError, PermissionError, ValueError):
+            os.kill(int(child.read_text()), signal.SIGKILL)
+
+
+@pytest.fixture(autouse=True)
+def no_stand_in_left(tmp_path: Path) -> Iterator[None]:
+    """Whatever the outcome of a test, nothing it started is left running."""
+    yield
+    end_stand_ins(tmp_path)
 
 
 @pytest.fixture
@@ -280,13 +308,7 @@ def folder(tmp_path: Path, kaban: FakeKaban) -> Iterator[Folder]:
     made = Folder(tmp_path / "F", kaban)
     yield made
     made.stop_all()
-    for record in made.standin.record.glob("start-*.json"):
-        pgid = json.loads(record.read_text())["pgid"]
-        if group_alive(pgid):
-            os.killpg(pgid, signal.SIGKILL)
-    for child in made.standin.record.glob("child-*.txt"):
-        with contextlib.suppress(ProcessLookupError, PermissionError, ValueError):
-            os.kill(int(child.read_text()), signal.SIGKILL)
+    end_stand_ins(made.path)
 
 
 @pytest.fixture

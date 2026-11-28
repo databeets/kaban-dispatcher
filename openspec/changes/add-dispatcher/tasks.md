@@ -86,6 +86,18 @@ A separate verifier writes the external black-box checks from the scenarios in `
 - [x] 11.14 Processes left in the command's group after it exits are ended, with one `command.group-ended` line; verify a program test
 - [x] 11.15 The quality gate passes on the final tree
 
+## 12. Second code review follow-up (spec amended in 37aa527)
+
+- [x] 12.1 The leftover check before any lost or restarted run is reported, at any sweep (`command.stopping` `restarted` or `lost`); verify a program test whose start-up sweep fails
+- [x] 12.2 The process record in `<state_dir>/processes/<board>-<card>-<run>.json` (mode 0600), written when the command is started, removed when the run's handling ends, read without following a link, none in the run folder; `command.record-failed` when it cannot be written; verify program tests for the place, the removal, an emptied working folder, a link, and an unwritable records folder
+- [x] 12.3 The scenario "Owner and dispatcher end the same run" as corrected: the owner reports once the relay has the dispatcher's held `failed` report, `request_timeout = 5`; verify 20 runs in a row
+- [x] 12.4 A group whose first process has exited is ended without a start-time check; verify a program test
+- [x] 12.5 No interruption between the command's start and its record without the command being ended; verify unit tests for a cancelled start and an error while recording
+- [x] 12.6 Passing trouble is a connection failure, no answer in time, 5xx, 408, 429 or not JSON; any other refused read is one `request.failed` line and not retried in that step, and in a held run ends it with the refused-read note; verify unit and program tests
+- [x] 12.7 The configuration and token files checked as opened: regular and private, a folder or named pipe refused like a file of the wrong kind; verify unit tests
+- [x] 12.8 Every folder the dispatcher creates under `state_dir` with mode 0700; verify a program test started with umask 022
+- [x] 12.9 The quality gate passes twice on the final tree
+
 ## Workflow follow-up
 
 - The verifier writes the black-box checks for the seven specs in the checks repository and runs them against the build.
