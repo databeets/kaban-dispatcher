@@ -111,6 +111,7 @@ class RunSummary:
     runner: str | None
     claimed_by: str
     claimed: str
+    started: str | None = None
 
     @property
     def open(self) -> bool:
@@ -125,6 +126,7 @@ def parse_run_summary(value: Any) -> RunSummary:
         runner=_optional_string(data, "runner", "run"),
         claimed_by=_string(data, "claimed_by", "run"),
         claimed=_string(data, "claimed", "run"),
+        started=data.get("started") if isinstance(data.get("started"), str) else None,
     )
 
 

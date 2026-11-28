@@ -120,7 +120,10 @@ def test_owner_and_dispatcher_end_the_same_run(
         return None
 
     build.hook = hook
-    program = started(folder, plan=f"touch:{exited};exit:3")
+    # A time limit above the 2 s hold, so a busy machine does not time it out.
+    program = started(
+        folder, plan=f"touch:{exited};exit:3", timing={"request_timeout": 3}
+    )
     card = build.card_in("build", "work")
     wait_for(exited.exists)
     exit_at = time.monotonic()

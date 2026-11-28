@@ -6,7 +6,12 @@ import stat
 from pathlib import Path
 from typing import Any
 
-from kaban_dispatcher.adapters.base import Adapter, ExitInfo, Handle, RunContext
+from kaban_dispatcher.adapters.base import (
+    Adapter,
+    ExitInfo,
+    Handle,
+    RunContext,
+)
 from kaban_dispatcher.adapters.command import (
     CommandAdapter,
     command_env,
@@ -36,6 +41,12 @@ class RecordingHandle:
 
 
 class RecordingAdapter:
+    async def leftover(self, run_dir: Path) -> int | None:
+        return None
+
+    async def end_leftover(self, pgid: int, grace: float) -> bool:
+        return False
+
     def __init__(self) -> None:
         self.started: list[RunContext] = []
 
@@ -163,20 +174,31 @@ def test_environment(tmp_path: Path) -> None:
     token = make_token()
     base = {
         "PATH": "/usr/bin",
+        "HOME": "/h",
+        "LC_CTYPE": "C",
         "CHECK_MARK": "kept",
+        "SSH_AUTH_SOCK": "/agent",
+        "CLOUD_SECRET": "s",
         "KABAN_TOKEN_FILE": "/nowhere",
         "KABAN_PORT": "1",
         "HARNESS_MODE": "outer",
     }
     ctx = context(
         tmp_path / "run",
-        profile=profile(env={"HARNESS_MODE": "test"}),
+        profile=profile(
+            env={"HARNESS_MODE": "test"}, inherit_env=("CHECK_MARK", "NOT_SET")
+        ),
         reporter_token=token,
         card_json={"id": "task-0007", "ai_budget_usd": 2.5},
     )
     env = command_env(base, ctx)
-    assert env["CHECK_MARK"] == "kept" and env["PATH"] == "/usr/bin"
-    assert env["HARNESS_MODE"] == "test"
+    assert {name: env[name] for name in env if not name.startswith("KABAN_")} == {
+        "PATH": "/usr/bin",
+        "HOME": "/h",
+        "LC_CTYPE": "C",
+        "CHECK_MARK": "kept",
+        "HARNESS_MODE": "test",
+    }
     assert "KABAN_TOKEN_FILE" not in env and "KABAN_PORT" not in env
     assert {name: env[name] for name in env if name.startswith("KABAN_")} == {
         "KABAN_URL": "http://127.0.0.1:4555",

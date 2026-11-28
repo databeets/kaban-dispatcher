@@ -10,12 +10,14 @@ HOME_PATHS = re.compile("/(?:" + "Users|home" + ")/[A-Za-z0-9._-]")
 TOKEN = re.compile("kaban_" + "[0-9a-f]{64}")
 # The made-up token of the specs' scenarios, which no server ever issued.
 EXAMPLE = "kaban_" + "0123456789abcdef" * 4
-# Control characters other than tab and line feed, and direction marks.
+# Control characters other than tab and line feed (C0 and C1), line and paragraph
+# separators, and direction marks.
 RAW = re.compile(
     "["
     + "".join(chr(code) for code in (*range(0x00, 0x09), *range(0x0B, 0x20), 0x7F))
     + "".join(chr(code) for code in (0x200E, 0x200F, *range(0x202A, 0x202F)))
     + "".join(chr(code) for code in range(0x2066, 0x206A))
+    + "".join(chr(code) for code in (*range(0x80, 0xA0), 0x2028, 0x2029))
     + "]"
 )
 

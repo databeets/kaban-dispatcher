@@ -38,7 +38,7 @@ EVENTS: dict[str, tuple[str, tuple[str, ...]]] = {
     "command.started": ("info", ("pid", "command", "workdir", "run_dir")),
     "command.start-failed": ("error", ()),
     "run.running": ("info", ()),
-    "command.stopping": ("info", ("reason",)),
+    "command.stopping": ("info", ("reason", "pid")),
     "command.killed": ("warn", ()),
     "output.truncated": ("info", ("limit",)),
     "command.ended": ("info", ("exit_status", "signal", "seconds")),
@@ -48,10 +48,14 @@ EVENTS: dict[str, tuple[str, tuple[str, ...]]] = {
     "run.unreported": ("error", ()),
     "card.moved": ("info", ("outcome", "from", "to")),
     "move.skipped": ("info", ("outcome", "reason")),
-    "move.refused": ("warn", ("outcome", "to", "status")),
+    "move.refused": ("warn", ("outcome", "to", "status", "reason")),
     "check.ok": ("info", ("subject",)),
     "check.problem": ("error", ("subject", "lane", "reason")),
     "check.note": ("info", ("subject", "profile", "reason")),
+    "log.file-failed": ("error", ("path",)),
+    "claim.given-up": ("warn", ("lane", "lane_revision")),
+    "command.group-ended": ("info", ("pid",)),
+    "run.internal-error": ("error", ("error_type", "error")),
 }
 
 
@@ -67,12 +71,19 @@ class Log:
     def __init__(self, stream: TextIO | None = None) -> None:
         self._stream = stream if stream is not None else sys.stderr
         self._file_fd: int | None = None
+        self._file_path: Path | None = None
+        self._file_failed = False
         self._lock = threading.Lock()
         self._once: set[Hashable] = set()
 
     def open_file(self, path: Path) -> None:
         """Append every later line to `path`, created with mode 0600 when missing."""
-        self._file_fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
+        self._file_path = path
+        try:
+            self._file_fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
+        except OSError as error:
+            self._file_failed = True
+            self._write_stream(self._failure_line(error))
 
     def close(self) -> None:
         if self._file_fd is not None:
@@ -116,13 +127,31 @@ class Log:
             line[key] = extra.pop(key, None)
         if extra:
             raise ValueError(f"unexpected keys for {event}: {sorted(extra)}")
-        text = hide_tokens(json.dumps(line, ensure_ascii=False)) + "\n"
+        text = hide_tokens(json.dumps(line, ensure_ascii=True)) + "\n"
         with self._lock:
-            try:
-                self._stream.write(text)
-                self._stream.flush()
-            except OSError, ValueError:
-                pass
-            if self._file_fd is not None:
-                with contextlib.suppress(OSError):
-                    os.write(self._file_fd, text.encode("utf-8"))
+            self._write_stream(text)
+            if self._file_fd is not None and not self._file_failed:
+                try:
+                    os.write(self._file_fd, text.encode("ascii"))
+                except OSError as error:
+                    self._file_failed = True
+                    self._write_stream(self._failure_line(error))
+
+    def _write_stream(self, text: str) -> None:
+        with contextlib.suppress(OSError, ValueError):
+            self._stream.write(text)
+            self._stream.flush()
+
+    def _failure_line(self, error: OSError) -> str:
+        line = {
+            "at": timestamp(),
+            "level": "error",
+            "event": "log.file-failed",
+            "board": None,
+            "card": None,
+            "run": None,
+            "message": f"cannot write the log file {self._file_path} "
+            f"({error.strerror}); logging goes on on standard error only",
+            "path": None if self._file_path is None else str(self._file_path),
+        }
+        return hide_tokens(json.dumps(line, ensure_ascii=True)) + "\n"

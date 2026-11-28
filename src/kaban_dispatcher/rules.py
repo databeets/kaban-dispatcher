@@ -89,6 +89,7 @@ class View:
     attempted: Collection[VisitKey]
     caught_up: Collection[RunKey]
     stopping: bool
+    given_up: Collection[VisitKey] = ()
 
 
 def plan_board(
@@ -136,17 +137,25 @@ def decide(
 ) -> Action | None:
     """The steps of design decision 5 for one card in a served lane."""
     key = (board, card.id)
+    visit = (board, card.id, card.lane_revision)
     run = card.run
     if key in view.held:
         return None
-    if run is not None and run.claimed_by == view.actor:
+    # Its own claim whose answers were lost: a new claim finds and adopts it.
+    readopt = (
+        run is not None
+        and run.claimed_by == view.actor
+        and run.state == "claimed"
+        and visit in view.given_up
+    )
+    if run is not None and run.claimed_by == view.actor and not readopt:
         if run.open:
             return None  # its own run that it does not hold: the lost-run rule
         if (board, card.id, run.id) not in view.caught_up:
             return CatchUp(card, lane)
-    if run is not None:
+    if run is not None and not readopt:
         return Skip(card, lane, "has-run")
-    if key in view.claiming or (board, card.id, card.lane_revision) in view.attempted:
+    if key in view.claiming or visit in view.attempted:
         return None
     if is_blocked(card, cards_by_id, workflow):
         return Skip(card, lane, "blocked")

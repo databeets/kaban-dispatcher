@@ -80,6 +80,19 @@ def test_a_flood_is_capped_without_holding_the_command_up(tmp_path: Path) -> Non
     assert '"output.truncated"' in stream.getvalue()
 
 
+def test_output_cut_after_a_line_feed(tmp_path: Path) -> None:
+    from kaban_dispatcher.process import copy_output
+
+    read_fd, write_fd = os.pipe()
+    os.write(write_fd, b"x" * 1023 + b"\n" + b"y" * 5000)
+    os.close(write_fd)
+    output = tmp_path / "output.log"
+    output.write_bytes(b"")
+    copy_output(read_fd, output, 1024, lambda: None)
+    marker = b"[kaban-dispatcher: output truncated at 1024 bytes]\n"
+    assert output.read_bytes() == b"x" * 1023 + b"\n" + marker
+
+
 def test_term_then_kill_for_a_command_that_ignores_term(tmp_path: Path) -> None:
     standin, _run_dir, _stream, start = started(tmp_path, "ignore-term;child;sleep")
 

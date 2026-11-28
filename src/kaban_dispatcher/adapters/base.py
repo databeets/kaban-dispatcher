@@ -77,3 +77,15 @@ class Adapter(Protocol):
     async def start(self, ctx: RunContext) -> Handle:
         """Start the harness for a run; raise `StartFailed` when it cannot start."""
         ...
+
+    async def leftover(self, run_dir: Path) -> int | None:
+        """The process group an earlier dispatcher left running for a run, if any.
+
+        Only one whose recorded process is alive with the recorded start time; a
+        reused process id is someone else's and is not returned.
+        """
+        ...
+
+    async def end_leftover(self, pgid: int, grace: float) -> bool:
+        """End that group as a command is ended; True when it had to be killed."""
+        ...

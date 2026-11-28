@@ -58,6 +58,8 @@ def connection(base_url: str, timeout: float) -> http.client.HTTPConnection:
     """A connection to the server, with no proxy, for one request."""
     split = urlsplit(base_url)
     host = split.hostname or ""
+    if split.scheme == "http" and host.lower() == "localhost":
+        host = "127.0.0.1"  # as the Kaban client does: never another address
     if split.scheme == "https":
         return http.client.HTTPSConnection(host, split.port, timeout=timeout)
     return http.client.HTTPConnection(host, split.port, timeout=timeout)

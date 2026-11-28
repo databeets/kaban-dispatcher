@@ -18,13 +18,13 @@ packages = ["src/kaban_dispatcher"]
 
 [dependency-groups]
 dev = [
-  "mypy>=1.13,<3",
-  "pytest>=8.3,<10",
-  "ruff>=0.8,<1",
+  "mypy>=2.4,<3",
+  "pytest>=9.2,<10",
+  "ruff>=0.17,<0.18",
 ]
 
 [tool.uv]
-exclude-newer = "2026-11-14T00:00:00Z"
+exclude-newer = "2026-11-13T00:00:00Z"
 
 [tool.ruff]
 line-length = 88

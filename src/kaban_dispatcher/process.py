@@ -2,8 +2,13 @@
 
 import asyncio
 import contextlib
+import ctypes
+import json
 import os
 import signal
+import struct
+import subprocess
+import sys
 import threading
 import time
 from collections.abc import Callable, Mapping, Sequence
@@ -12,6 +17,114 @@ from pathlib import Path
 from kaban_dispatcher.adapters.base import ExitInfo
 
 _CHUNK = 64 * 1024
+RECORD = "process.json"
+
+
+def start_time(pid: int) -> str | None:
+    """The process's start time as the system reports it, or None if not running.
+
+    To the microsecond where the system gives it (macOS through `sysctl`, Linux
+    through `/proc`), so that a process id reused within the same second does not
+    match; `ps -o lstart=` (to the second) elsewhere. Compared only for equality.
+    """
+    if sys.platform == "darwin":
+        return _darwin_start_time(pid)
+    if sys.platform.startswith("linux"):
+        return _linux_start_time(pid)
+    return _ps_start_time(pid)
+
+
+# sysctl names: CTL_KERN, KERN_PROC, KERN_PROC_PID.
+_KERN_PROC_PID = (1, 14, 1)
+# The size of `struct kinfo_proc` on 64-bit macOS; its first field is
+# `struct extern_proc`, whose first field is the start time as a `struct timeval`.
+_KINFO_PROC_SIZE = 648
+
+
+def _darwin_start_time(pid: int) -> str | None:
+    libc = ctypes.CDLL(None, use_errno=True)
+    names = (ctypes.c_int * 4)(*_KERN_PROC_PID, pid)
+    buffer = ctypes.create_string_buffer(_KINFO_PROC_SIZE)
+    size = ctypes.c_size_t(_KINFO_PROC_SIZE)
+    if libc.sysctl(names, 4, buffer, ctypes.byref(size), None, 0) != 0:
+        return None
+    if size.value < 16:
+        return None  # no such process
+    seconds, micros = struct.unpack_from("=qi", buffer.raw, 0)
+    if seconds == 0:
+        return None
+    return f"{seconds}.{micros:06d}"
+
+
+def _linux_start_time(pid: int) -> str | None:
+    try:
+        text = Path(f"/proc/{pid}/stat").read_text()
+    except OSError:
+        return None
+    fields = text[text.rfind(")") + 2 :].split()
+    return f"ticks:{fields[19]}" if len(fields) > 19 else None
+
+
+def _ps_start_time(pid: int) -> str | None:
+    env = {"PATH": os.environ.get("PATH", os.defpath), "LC_ALL": "C", "TZ": "UTC"}
+    try:
+        done = subprocess.run(
+            ["ps", "-o", "lstart=", "-p", str(pid)],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=5,
+            stdin=subprocess.DEVNULL,
+        )
+    except OSError, subprocess.SubprocessError:
+        return None
+    text = " ".join(done.stdout.split())
+    return text if done.returncode == 0 and text else None
+
+
+def write_record(run_dir: Path, pgid: int, started: str) -> None:
+    """Record the command's process group and its start time in the run folder."""
+    data = json.dumps({"pgid": pgid, "start_time": started}).encode()
+    fd = os.open(run_dir / RECORD, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        os.write(fd, data)
+    finally:
+        os.close(fd)
+
+
+def read_record(run_dir: Path) -> tuple[int, str] | None:
+    try:
+        data = json.loads((run_dir / RECORD).read_text())
+        pgid, started = data["pgid"], data["start_time"]
+    except OSError, ValueError, KeyError, TypeError:
+        return None
+    if type(pgid) is not int or pgid <= 1 or not isinstance(started, str):
+        return None
+    if not started:
+        return None
+    return pgid, started
+
+
+def group_alive(pgid: int) -> bool:
+    try:
+        os.killpg(pgid, 0)
+    except ProcessLookupError, PermissionError:
+        return False
+    return True
+
+
+async def end_group(pgid: int, grace: float) -> bool:
+    """SIGTERM to the group, then SIGKILL after `grace`; True when it was killed."""
+    with contextlib.suppress(ProcessLookupError, PermissionError):
+        os.killpg(pgid, signal.SIGTERM)
+    deadline = time.monotonic() + grace
+    while group_alive(pgid) and time.monotonic() < deadline:
+        await asyncio.sleep(0.05)
+    if not group_alive(pgid):
+        return False
+    with contextlib.suppress(ProcessLookupError, PermissionError):
+        os.killpg(pgid, signal.SIGKILL)
+    return True
 
 
 def truncation_line(limit: int) -> bytes:

@@ -5,7 +5,7 @@ from dataclasses import dataclass
 
 from kaban_dispatcher.errors import Refused, TokenRefused
 from kaban_dispatcher.model import Run
-from kaban_dispatcher.services import Services
+from kaban_dispatcher.services import Services, Where
 
 
 @dataclass(frozen=True)
@@ -60,16 +60,25 @@ def _skipped(services: Services, ended: Ended, reason: str, message: str) -> Non
     )
 
 
-def _refused(services: Services, ended: Ended, target: str | None, status: int) -> None:
+def _refused(
+    services: Services,
+    ended: Ended,
+    target: str | None,
+    status: int,
+    reason: str | None = None,
+    text: str | None = None,
+) -> None:
     services.log.emit(
         "move.refused",
-        f"the server refused the {ended.state} move with {status}",
+        f"the server refused the {ended.state} move with {status}"
+        + (f": {text}" if text else ""),
         board=ended.board,
         card=ended.card,
         run=ended.run,
         outcome=ended.state,
         to=target,
         status=status,
+        reason=reason,
     )
 
 
@@ -84,9 +93,11 @@ async def outcome_move(
         _skipped(services, ended, "card-moved", "the card was moved out of the lane")
         return
     api = services.api
-    where = {"board": ended.board, "card": ended.card, "run": ended.run}
+    where: Where = {"board": ended.board, "card": ended.card, "run": ended.run}
     try:
-        workflow = await services.retry(lambda: api.workflow(ended.board), **where)
+        workflow = await services.retry(
+            lambda: api.workflow(ended.board), read=True, **where
+        )
     except Refused as error:
         _refused(services, ended, None, error.status or 0)
         return
@@ -113,7 +124,8 @@ async def outcome_move(
             **where,
         )
     except Refused as error:
-        if error.status == 409:
+        stale_visit = "card" in error.body or error.reason == "lane-revision"
+        if error.status == 409 and stale_visit:
             _skipped(
                 services,
                 ended,
@@ -121,7 +133,15 @@ async def outcome_move(
                 "the card has left the visit the run belonged to; no move",
             )
         else:
-            _refused(services, ended, target, error.status or 0)
+            text = error.body.get("error")
+            _refused(
+                services,
+                ended,
+                target,
+                error.status or 0,
+                error.reason,
+                text if isinstance(text, str) else None,
+            )
         return
     except TokenRefused:
         return

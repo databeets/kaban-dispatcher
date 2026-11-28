@@ -18,6 +18,10 @@ from tests.fake_kaban import FakeKaban
 
 STANDIN_SOURCE = Path(__file__).parent / "standins" / "standin.py"
 
+# Files the tests write (configurations, token files) are private to their owner,
+# as the dispatcher requires; the tests that check that rule set modes themselves.
+os.umask(0o077)
+
 FAST_TIMING: dict[str, Any] = {
     "sweep_interval": 1,
     "request_timeout": 2,

@@ -12,7 +12,7 @@ from kaban_dispatcher.errors import Refused, TokenRefused, Transient
 from kaban_dispatcher.model import Run
 from kaban_dispatcher.outcomes import ended_from_run, log_run_ended, outcome_move
 from kaban_dispatcher.rundir import create_run_dir, run_dir_path
-from kaban_dispatcher.services import Services
+from kaban_dispatcher.services import Services, Where
 
 NOTE_PREFIX = "kaban-dispatcher: "
 
@@ -65,6 +65,10 @@ RESTARTED = Cause(
     f"{NOTE_PREFIX}the dispatcher restarted; this run's command is no longer watched.",
 )
 LOST = Cause("lost", f"{NOTE_PREFIX}the dispatcher lost track of this run.")
+INTERNAL = Cause(
+    "internal-error",
+    f"{NOTE_PREFIX}the dispatcher had an internal error while handling this run.",
+)
 
 
 async def report_failed(
@@ -83,13 +87,13 @@ async def report_failed(
     """
     api = services.api
     actor = services.settings.actor
-    where = {"board": board, "card": card, "run": run_id}
+    where: Where = {"board": board, "card": card, "run": run_id}
     need_read = read_first
     while True:
         if need_read:
             try:
                 run = await services.retry(
-                    lambda: api.run(board, card, run_id), **where
+                    lambda: api.run(board, card, run_id), read=True, **where
                 )
             except Refused:
                 return None
@@ -172,8 +176,53 @@ class HeldRun:
             await self._life()
         except TokenRefused:
             pass
+        except Exception as error:  # any unexpected error ends the run, not the program
+            await self._internal_error(error)
         finally:
             self._on_done(self)
+
+    async def _internal_error(self, error: Exception) -> None:
+        """Log it as one line, end the command as for a stop, report `failed`."""
+        services = self.services
+        services.log.emit(
+            "run.internal-error",
+            "internal error while handling the run",
+            error_type=type(error).__name__,
+            error=str(error),
+            **self._where(),
+        )
+        try:
+            handle = self.handle
+            if handle is not None and handle.alive():
+                services.log.emit(
+                    "command.stopping",
+                    "ending the command after an internal error, as on a stop",
+                    reason="dispatcher-stopping",
+                    pid=handle.pid,
+                    **self._where(),
+                )
+                await self._end(handle, asyncio.ensure_future(handle.wait()))
+            if self.board_gone:
+                self.settled = True
+                return
+            final = await report_failed(
+                services, self.board, self.card, self.run_id, INTERNAL, read_first=True
+            )
+            self.settled = True
+            if final is not None:
+                ended = ended_from_run(final)
+                log_run_ended(services, ended)
+                await outcome_move(services, ended, lambda: self.board_gone)
+        except TokenRefused:
+            pass
+        except Exception as again:
+            services.log.emit(
+                "run.internal-error",
+                "internal error while ending the run",
+                error_type=type(again).__name__,
+                error=str(again),
+                **self._where(),
+            )
 
     async def _life(self) -> None:
         services = self.services
@@ -217,9 +266,9 @@ class HeldRun:
         final = await report_failed(
             services, self.board, self.card, self.run_id, cause, read_first=True
         )
+        self.settled = True  # a refused report was logged; it is not retried
         if final is None:
             return
-        self.settled = True
         ended = ended_from_run(final)
         log_run_ended(services, ended)
         await outcome_move(services, ended, lambda: self.board_gone)
@@ -228,9 +277,9 @@ class HeldRun:
         api = self.services.api
         try:
             return await self.services.retry(
-                lambda: api.card(self.board, self.card), **self._where()
+                lambda: api.card(self.board, self.card), read=True, **self._where()
             )
-        except Refused:
+        except Refused:  # 404: the board (or its card) is gone
             return None
 
     async def _start_and_watch(self, card_json: dict[str, Any], run_dir: Any) -> Cause:
@@ -352,11 +401,18 @@ class HeldRun:
                 "command.stopping",
                 f"ending the command ({why})",
                 reason=why,
+                pid=handle.pid,
                 **self._where(),
             )
             await self._end(handle, exit_task)
         info = await exit_task
         if why is None and handle.alive():
+            services.log.emit(
+                "command.group-ended",
+                "the command exited; ending the processes left in its group",
+                pid=handle.pid,
+                **self._where(),
+            )
             await self._end(handle, exit_task)
         services.log.emit(
             "command.ended",

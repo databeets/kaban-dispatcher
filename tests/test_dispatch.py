@@ -274,7 +274,12 @@ def test_a_board_created_while_running_is_served(
 def test_two_dispatchers_start_a_card_once(build: FakeKaban, folder: Folder) -> None:
     folder.config(plan="report:done;exit:0")
     first = folder.run(name="first")
-    folder.config(plan="report:done;exit:0", actor="dispatcher-2", name="second.toml")
+    folder.config(
+        plan="report:done;exit:0",
+        actor="dispatcher-2",
+        name="second.toml",
+        state_dir="state-2",
+    )
     second = folder.run(config="second.toml", name="second")
     first.wait_line("sweep.finished")
     second.wait_line("sweep.finished")
@@ -289,6 +294,23 @@ def test_two_dispatchers_start_a_card_once(build: FakeKaban, folder: Folder) -> 
     refused = other.events("claim.refused", card=card, status=409, reason="run-exists")
     skipped = other.events("card.skipped", card=card, reason="has-run")
     assert refused or skipped
+
+
+def test_one_dispatcher_per_state_folder(build: FakeKaban, folder: Folder) -> None:
+    first = started(folder)
+    second = folder.run(name="second")
+    assert second.wait(timeout=5) == 3
+    (line,) = second.lines()
+    assert (line["event"], line["key"]) == ("config.invalid", "state_dir")
+    assert "another dispatcher" in line["message"]
+    check = folder.run("--check", name="check")
+    assert check.wait(timeout=5) == 0
+    assert first.proc.poll() is None
+    first.signal()
+    assert first.wait() == 0
+    third = folder.run(name="third")
+    third.wait_line("sweep.finished")
+    assert third.proc.poll() is None
 
 
 def test_adoption_after_a_lost_claim_answer(build: FakeKaban, folder: Folder) -> None:

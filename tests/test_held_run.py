@@ -99,7 +99,10 @@ def test_past_its_time_limit(build: FakeKaban, folder: Folder) -> None:
     start = start_of(folder, card)
     signals = wait_for(lambda: folder.standin.signals(start["pid"]), timeout=5)
     assert signals[0][0] == "SIGTERM"
-    assert 2 - 0.3 <= signals[0][1] - start["time"] <= 3.5
+    # From the process's start as the dispatcher saw it (the stand-in itself may
+    # take a moment to boot on a busy machine before it notes its own start).
+    began = line_time(program.wait_line("command.started", card=card)["at"])
+    assert 2 - 0.1 <= signals[0][1] - began <= 3.5
     run = ended(build, card)
     assert "time limit of 2 seconds" in run["note"]
     assert (run["cost_usd"], run["question"]) == (None, None)
@@ -196,11 +199,21 @@ def test_what_the_command_gets(build: FakeKaban, folder: Folder) -> None:
     placeholders = ["{board}", "--card={card}", "{run}", "{lane}", "{run_dir}"]
     placeholders += ["{skill_file}", "{{card}}"]
     command = [str(folder.standin.path), *arguments, *placeholders]
-    env = {"KABAN_TOKEN_FILE": "/nowhere", "KABAN_PORT": "1", "CHECK_MARK": "kept"}
+    env = {
+        "KABAN_TOKEN_FILE": "/nowhere",
+        "KABAN_PORT": "1",
+        "CHECK_MARK": "kept",
+        "SSH_AUTH_SOCK": "/tmp/agent.sock",
+        "CLOUD_SECRET_ACCESS_KEY": "made-up-secret",
+        "LC_CTYPE": "C",
+        "LANG": "C",
+        "USER": "someone",
+    }
     folder.config(
         plan="report:done;exit:0",
         profile={
             "command": command,
+            "inherit_env": ["CHECK_MARK", "NOT_SET_ANYWHERE"],
             "env": {
                 "STANDIN_DIR": str(folder.standin.record),
                 "STANDIN_PLAN": "report:done;exit:0",
@@ -227,8 +240,27 @@ def test_what_the_command_gets(build: FakeKaban, folder: Folder) -> None:
     found = start["env"]
     assert found["CHECK_MARK"] == "kept" and found["HARNESS_MODE"] == "test"
     assert found["PATH"] == os.environ["PATH"]
-    assert "KABAN_TOKEN_FILE" not in found and "KABAN_PORT" not in found
-    assert "KABAN_TOKEN" not in found
+    own = {**os.environ, **env}
+    passed_on = {"PATH", "HOME", "USER", "LOGNAME", "SHELL", "LANG", "TMPDIR", "TERM"}
+    inherited = {n for n in own if n in passed_on or n.startswith("LC_")}
+    kaban = {
+        "KABAN_URL",
+        "KABAN_BOARD",
+        "KABAN_CARD",
+        "KABAN_RUN",
+        "KABAN_LANE",
+        "KABAN_LANE_REVISION",
+        "KABAN_RUNNER",
+        "KABAN_ACTOR",
+        "KABAN_SKILL",
+        "KABAN_SKILL_FILE",
+        "KABAN_RUN_DIR",
+        "KABAN_BUDGET_USD",
+    }
+    profile_env = {"STANDIN_DIR", "STANDIN_PLAN", "HARNESS_MODE", "CHECK_MARK"}
+    # macOS adds this one to every process it starts; it is not the dispatcher's.
+    names = set(found) - {"__CF_USER_TEXT_ENCODING"}
+    assert names == inherited | kaban | profile_env
     expected = {
         "KABAN_URL": build.url,
         "KABAN_BOARD": "build",
@@ -261,6 +293,12 @@ def test_what_the_command_gets(build: FakeKaban, folder: Folder) -> None:
     assert stat.S_IMODE(Path(run_dir).stat().st_mode) == 0o700
     line = program.wait_line("run.claimed", card=card)
     assert started_within(start["time"], line["at"], 2)
+
+
+def line_time(at: str) -> float:
+    from datetime import datetime
+
+    return datetime.strptime(at, "%Y-%m-%dT%H:%M:%S.%f%z").timestamp()
 
 
 def started_within(started_at: float, claimed_at: str, seconds: float) -> bool:

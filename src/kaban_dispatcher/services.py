@@ -4,13 +4,22 @@ import asyncio
 import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
+from typing import TypedDict
 
 from kaban_dispatcher.adapters.base import Adapter
 from kaban_dispatcher.api import KabanApi
 from kaban_dispatcher.backoff import Backoff
 from kaban_dispatcher.config import Secrets, Settings
-from kaban_dispatcher.errors import RequestError, Transient
+from kaban_dispatcher.errors import Refused, RequestError, Transient
 from kaban_dispatcher.log import Log
+
+
+class Where(TypedDict):
+    """The board, card and run a log line or request is about."""
+
+    board: str
+    card: str
+    run: str
 
 
 @dataclass
@@ -73,16 +82,26 @@ class Services:
         board: str | None = None,
         card: str | None = None,
         run: str | None = None,
+        read: bool = False,
     ) -> T:
-        """Try until answered, waiting the retry delays after passing trouble."""
+        """Try until answered, waiting the retry delays after passing trouble.
+
+        With `read`, a refusal other than 404 is passing trouble too: only a 404
+        means that what was read is gone.
+        """
         backoff = self.backoff()
         while True:
             try:
                 return await attempt()
             except Transient as error:
-                delay = backoff.next()
-                self.request_failed(error, delay, board=board, card=card, run=run)
-                await asyncio.sleep(delay)
+                failure: RequestError = error
+            except Refused as error:
+                if not read or error.status == 404:
+                    raise
+                failure = error
+            delay = backoff.next()
+            self.request_failed(failure, delay, board=board, card=card, run=run)
+            await asyncio.sleep(delay)
 
     def seconds_left(self) -> float | None:
         """Seconds to the stop deadline, or None when no stop was asked for."""

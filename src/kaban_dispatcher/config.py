@@ -22,8 +22,12 @@ _SERVER_URL = re.compile(
     r"https?://(?:\[[0-9A-Fa-f:.]+\]|[A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?)"
     r"(?::(?P<port>[0-9]{1,5}))?/?"
 )
-_SAFE_HTTP_HOSTS = ("127.0.0.1", "localhost", "::1")
-_LINE_BREAKS = ("\n", "\r", " ", " ", "\x0b", "\x0c", "\x85")
+# Plain http:// carries a token only to these hosts, as the Kaban client's rule says;
+# `localhost` is reached at 127.0.0.1 and `[::1]` is refused like any other host.
+_SAFE_HTTP_HOSTS = ("127.0.0.1", "localhost")
+# Group and others may neither read nor write the configuration or a token file.
+_SHARED_BITS = 0o066
+_LINE_BREAKS = ("\n", "\r", "\u2028", "\u2029", "\x0b", "\x0c", "\x85")
 
 
 class ConfigError(Exception):
@@ -70,6 +74,7 @@ class Profile:
     max_parallel: int
     output_limit: int
     env: Mapping[str, str]
+    inherit_env: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -278,7 +283,23 @@ def _scan_for_tokens(value: Any, path: str) -> None:
             _scan_for_tokens(item, key_path(path, index))
 
 
+def check_private(key: str | None, path: Path) -> None:
+    """Refuse a file that group or others may read or write, naming it."""
+    try:
+        mode = path.stat().st_mode
+    except OSError:
+        return  # reading it reports the problem
+    if mode & _SHARED_BITS:
+        where = f"{key}: " if key else ""
+        raise ConfigError(
+            key,
+            f"{where}{path} may be read or written by group or others; "
+            "allow only its owner (chmod 600)",
+        )
+
+
 def _parse_file(path: Path) -> dict[str, Any]:
+    check_private(None, path)
     try:
         raw = path.read_bytes()
     except OSError as error:
@@ -420,6 +441,24 @@ def _env(table: _Table) -> dict[str, str]:
     return env
 
 
+def _inherit_env(table: _Table) -> tuple[str, ...]:
+    key = table.key("inherit_env")
+    value = table.get("inherit_env")
+    if value is None:
+        return ()
+    if not isinstance(value, list) or len(value) > 100:
+        raise ConfigError(key, f"{key}: must be a list of at most 100 variable names")
+    for index, name in enumerate(value):
+        path = key_path(key, index)
+        if not isinstance(name, str) or _ENV_NAME.fullmatch(name) is None:
+            raise ConfigError(path, f"{path}: not a variable name")
+        if name.startswith("KABAN_"):
+            raise ConfigError(
+                path, f"{path}: names starting with KABAN_ are set by the dispatcher"
+            )
+    return tuple(value)
+
+
 def _profile(name: str, table: _Table, actor: str, base: Path) -> Profile:
     if not is_profile_name(name):
         raise ConfigError(
@@ -437,6 +476,7 @@ def _profile(name: str, table: _Table, actor: str, base: Path) -> Profile:
     max_parallel = table.integer("max_parallel", 1, 1, 64)
     output_limit = table.integer("output_limit", 1_048_576, 1024, 1_073_741_824)
     env = _env(table)
+    inherit_env = _inherit_env(table)
     table.refuse_unknown()
     return Profile(
         name=name,
@@ -448,6 +488,7 @@ def _profile(name: str, table: _Table, actor: str, base: Path) -> Profile:
         max_parallel=max_parallel,
         output_limit=output_limit,
         env=env,
+        inherit_env=inherit_env,
     )
 
 
@@ -488,8 +529,8 @@ def _read_tokens(settings: Settings) -> Secrets:
         ):
             raise ConfigError(
                 "server.url",
-                "server.url: tokens are sent over plain http:// only to 127.0.0.1, "
-                "localhost or [::1]",
+                "server.url: tokens are sent over plain http:// only to 127.0.0.1 "
+                "or localhost",
             )
     dispatcher_token = None
     if settings.server.token_file is not None:
@@ -507,6 +548,7 @@ def _read_tokens(settings: Settings) -> Secrets:
 
 
 def _token(key: str, path: Path) -> str:
+    check_private(key, path)
     try:
         return read_token_file(path)
     except TokenFileError as error:
@@ -588,7 +630,8 @@ def settings_json(settings: Settings) -> dict[str, Any]:
                 "timeout": profile.timeout,
                 "max_parallel": profile.max_parallel,
                 "output_limit": profile.output_limit,
-                "env": dict(profile.env),
+                "env": dict.fromkeys(profile.env, "***"),
+                "inherit_env": list(profile.inherit_env),
             }
             for name, profile in settings.profiles.items()
         },

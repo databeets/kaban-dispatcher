@@ -37,7 +37,8 @@ from kaban_dispatcher.rules import (
     safe_skill_name,
     served_lane,
 )
-from kaban_dispatcher.services import Services
+from kaban_dispatcher.rundir import run_dir_path
+from kaban_dispatcher.services import Services, Where
 from kaban_dispatcher.stream import StreamSupervisor
 
 MAX_SKILL_BYTES = 1_048_576
@@ -74,6 +75,7 @@ class Dispatcher:
         ] = {}  # profile of each claim in flight or held
         self.claiming: set[CardKey] = set()
         self.attempted: set[VisitKey] = set()
+        self.given_up: set[VisitKey] = set()  # claims that met trouble twice
         self.caught_up: set[RunKey] = set()
         self.lost_reported: set[RunKey] = set()
         self.workflows: dict[str, Workflow] = {}
@@ -91,6 +93,7 @@ class Dispatcher:
 
     async def run(self) -> int:
         """Serve until a stop is asked for, then stop; return the exit status."""
+        asyncio.get_running_loop().set_exception_handler(self._loop_error)
         timing = self.s.settings.timing
         supervisor = StreamSupervisor(
             self.s.settings.server.base_url,
@@ -130,6 +133,15 @@ class Dispatcher:
                 return None
 
         return asyncio.create_task(guard())
+
+    def _loop_error(
+        self, loop: asyncio.AbstractEventLoop, context: dict[str, Any]
+    ) -> None:
+        """An error no task handled: stop as for an internal error, in JSON only."""
+        error = context.get("exception")
+        if not isinstance(error, BaseException):
+            error = RuntimeError(str(context.get("message", "unknown loop error")))
+        self.internal_error(error)
 
     def internal_error(self, error: BaseException) -> None:
         stop = self.s.stop
@@ -248,10 +260,9 @@ class Dispatcher:
             return
         try:
             cards = await self.s.api.cards(board)
-        except Transient as error:
-            self.s.request_failed(error, None, board=board, card=card)
-            return
-        except Refused:
+        except (Transient, Refused) as error:
+            if not (isinstance(error, Refused) and error.status == 404):
+                self.s.request_failed(error, None, board=board, card=card)
             return
         workflow = await self._served_workflow(board)
         if workflow is None:
@@ -311,7 +322,7 @@ class Dispatcher:
     async def _sweep(self, trigger: str, boards: set[str] | None) -> int:
         try:
             keys = await self.s.api.boards()
-        except Transient as error:
+        except (Transient, Refused) as error:
             self.s.request_failed(error, None)
             raise _SweepFailed() from None
         self._note_missing(set(keys))
@@ -356,7 +367,10 @@ class Dispatcher:
         except Transient as error:
             self.s.request_failed(error, None, board=board)
             raise _SweepFailed() from None
-        except Refused:
+        except Refused as refused:
+            if refused.status != 404:
+                self.s.request_failed(refused, None, board=board)
+                raise _SweepFailed() from None
             if self.s.settings.serves_board(board):
                 self._board_missing(board)
             return 0
@@ -392,20 +406,52 @@ class Dispatcher:
                 continue
             if key in self.held or key in self.claiming:
                 continue
+            if (board, card.id, card.lane_revision) in self.given_up:
+                continue  # its own given-up claim: the next claim adopts it
             run_key = (board, card.id, run.id)
             if run_key in self.lost_reported:
                 continue
             self.lost_reported.add(run_key)
             self.caught_up.add(run_key)
-            self._spawn_work(self._report_lost(board, card.id, run.id, cause))
+            self._spawn_work(
+                self._report_lost(board, card.id, run.id, run.claimed, cause)
+            )
 
-    async def _report_lost(self, board: str, card: str, run: str, cause: Cause) -> None:
+    async def _report_lost(
+        self, board: str, card: str, run: str, claimed: str, cause: Cause
+    ) -> None:
+        if cause is RESTARTED:
+            await self._end_leftover(board, card, run, claimed)
         final = await report_failed(self.s, board, card, run, cause, read_first=False)
         if final is None:
             return
         ended = ended_from_run(final)
         log_run_ended(self.s, ended)
         await outcome_move(self.s, ended, lambda: board in self.dropped)
+
+    async def _end_leftover(
+        self, board: str, card: str, run: str, claimed: str
+    ) -> None:
+        """End the command an earlier, killed dispatcher left running for a run."""
+        try:
+            run_dir = run_dir_path(self.s.settings.state_dir, board, card, run, claimed)
+        except OSError:
+            return
+        pgid = await self.s.adapter.leftover(run_dir)
+        if pgid is None:
+            return
+        where: Where = {"board": board, "card": card, "run": run}
+        self.s.log.emit(
+            "command.stopping",
+            "ending the command an earlier dispatcher left running",
+            reason="restarted",
+            pid=pgid,
+            **where,
+        )
+        if await self.s.adapter.end_leftover(pgid, self.s.settings.timing.kill_grace):
+            self.s.log.emit(
+                "command.killed", "the command's process group was killed", **where
+            )
 
     def _spawn_work(self, work: Coroutine[Any, Any, Any]) -> asyncio.Task[Any]:
         task = self._guarded(work)
@@ -423,8 +469,15 @@ class Dispatcher:
             if failing:
                 raise
             return None
-        except Refused:
-            self._board_missing(board)
+        except Refused as refused:
+            if refused.status == 404:
+                self._board_missing(board)
+                return None
+            self.s.request_failed(refused, None, board=board)  # passing trouble
+            if failing:
+                raise Transient(
+                    refused.method, refused.path, refused.status, "refused"
+                ) from None
             return None
         self.workflows[board] = workflow
         return workflow
@@ -457,6 +510,7 @@ class Dispatcher:
             claiming=self.claiming,
             attempted=self.attempted,
             caught_up=self.caught_up,
+            given_up=self.given_up,
             stopping=self.s.stop.stopping,
         )
 
@@ -538,7 +592,11 @@ class Dispatcher:
         api = self.s.api
         try:
             run = await self.s.retry(
-                lambda: api.run(board, card, run_id), board=board, card=card, run=run_id
+                lambda: api.run(board, card, run_id),
+                board=board,
+                card=card,
+                run=run_id,
+                read=True,
             )
         except Refused:
             return
@@ -586,6 +644,7 @@ class Dispatcher:
         if claimed is None:
             self.reserved.pop(key, None)
             return False
+        self.given_up.discard((board, card.id, card.lane_revision))
         run, adopted = claimed
         profile = self.s.settings.profiles[runner]
         held = HeldRun(self.s, profile, skill_name, skill, run, self._held_done)
@@ -619,6 +678,7 @@ class Dispatcher:
         settings = self.s.settings
         reporter = settings.profiles[runner].reporter
         where = {"board": board, "card": card.id}
+        visit = (board, card.id, card.lane_revision)
         for attempt in (1, 2):
             try:
                 run = await api.claim(
@@ -631,9 +691,11 @@ class Dispatcher:
                     await asyncio.sleep(settings.timing.retry_initial)
                     continue
                 self.s.request_failed(error, None, **where)
+                self._give_up(board, card, lane)
                 return None
             except Refused as error:
-                own = self._own_claimed_run(error) if attempt == 2 else None
+                may_adopt = attempt == 2 or visit in self.given_up
+                own = self._own_claimed_run(error) if may_adopt else None
                 if own is not None:
                     adopted = await self._adopt(board, card.id, own)
                     return None if adopted is None else (adopted, True)
@@ -641,12 +703,31 @@ class Dispatcher:
                 return None
         return None
 
+    def _give_up(self, board: str, card: Card, lane: str) -> None:
+        """A claim without an answer twice: a later sweep may send it again."""
+        visit = (board, card.id, card.lane_revision)
+        self.attempted.discard(visit)
+        self.given_up.add(visit)
+        if self.s.log.once(("claim.given-up", *visit)):
+            self.s.log.emit(
+                "claim.given-up",
+                "the claim got no answer twice; a later sweep tries again",
+                board=board,
+                card=card.id,
+                lane=lane,
+                lane_revision=card.lane_revision,
+            )
+
     async def _adopt(self, board: str, card: str, run_id: str) -> Run | None:
         """Read its own claimed run whose claim answer was lost."""
         api = self.s.api
         try:
             return await self.s.retry(
-                lambda: api.run(board, card, run_id), board=board, card=card, run=run_id
+                lambda: api.run(board, card, run_id),
+                board=board,
+                card=card,
+                run=run_id,
+                read=True,
             )
         except Refused:
             return None
@@ -658,7 +739,8 @@ class Dispatcher:
             run = parse_run_summary(error.body.get("run"))
         except ValueError:
             return None
-        if run.claimed_by == self.s.settings.actor and run.state == "claimed":
+        mine = run.claimed_by == self.s.settings.actor
+        if mine and run.state == "claimed" and run.started is None:
             return run.id
         return None
 
@@ -703,4 +785,7 @@ class Dispatcher:
             del self.held[key]
         self.reserved.pop(key, None)
         self.caught_up.add((held.board, held.card, held.run_id))
+        # Never reported again in this life, the lost-run rule included: its report
+        # was made, or refused (403, 404) and is not sent again.
+        self.lost_reported.add((held.board, held.card, held.run_id))
         self.request_sweep("slot-free")

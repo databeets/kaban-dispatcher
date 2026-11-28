@@ -1,8 +1,10 @@
 """The command line: options, help, version, the start and the exit status."""
 
 import asyncio
+import fcntl
 import os
 import signal
+import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -106,21 +108,52 @@ def _load(args: Args, log: Log) -> tuple[Settings, Secrets, CommandAdapter]:
         errors = adapter.check(profile)
         if errors:
             raise errors[0]
-    if settings.log_file is not None:
-        try:
-            log.open_file(settings.log_file)
-        except OSError as error:
-            raise ConfigError(
-                "log_file",
-                f"log_file: cannot open {settings.log_file}: {error.strerror}",
-            ) from None
     if not args.check:
         prepare_state_dir(settings)
+        lock_state_dir(settings)
+    if settings.log_file is not None:
+        log.open_file(settings.log_file)  # a failure is one log.file-failed line
     return settings, secrets, adapter
+
+
+# The lock on the state folder, held open (and so locked) until the process exits.
+_held_locks: list[int] = []
+
+
+def lock_state_dir(settings: Settings) -> None:
+    """One dispatcher per state folder: an exclusive lock on `<state_dir>/lock`."""
+    path = settings.state_dir / "lock"
+    try:
+        fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o600)
+    except OSError as error:
+        raise ConfigError(
+            "state_dir", f"state_dir: cannot open {path}: {error.strerror}"
+        ) from None
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        os.close(fd)
+        raise ConfigError(
+            "state_dir",
+            f"state_dir: another dispatcher is using the state folder "
+            f"{settings.state_dir}",
+        ) from None
+    _held_locks.append(fd)
 
 
 def run(argv: list[str]) -> int:
     log = Log()
+
+    def thread_error(hook: threading.ExceptHookArgs) -> None:
+        """An error in a helper thread: one JSON line, never a traceback."""
+        log.emit(
+            "run.internal-error",
+            "internal error in a helper thread",
+            error_type=hook.exc_type.__name__,
+            error=str(hook.exc_value),
+        )
+
+    threading.excepthook = thread_error
     try:
         args = parse_args(argv)
     except UsageError as error:

@@ -1,5 +1,7 @@
 """The command adapter: the profile's argument list, started without a shell."""
 
+import asyncio
+import contextlib
 import os
 import shutil
 import signal
@@ -15,7 +17,14 @@ from kaban_dispatcher.config import (
     fill_placeholders,
 )
 from kaban_dispatcher.log import Log
-from kaban_dispatcher.process import Process
+from kaban_dispatcher.process import (
+    Process,
+    end_group,
+    group_alive,
+    read_record,
+    start_time,
+    write_record,
+)
 from kaban_dispatcher.tokens import hide_tokens
 
 
@@ -37,9 +46,23 @@ def decimal_text(value: float) -> str:
     return format(Decimal(repr(value)), "f")
 
 
+# What a command gets of the dispatcher's own environment, beside `inherit_env`.
+BASE_NAMES = ("PATH", "HOME", "USER", "LOGNAME", "SHELL", "LANG", "TMPDIR", "TERM")
+
+
+def inherited(base: Mapping[str, str], extra: tuple[str, ...]) -> dict[str, str]:
+    """The few variables passed on: the base names, every `LC_*`, and `extra`."""
+    return {
+        name: value
+        for name, value in base.items()
+        if (name in BASE_NAMES or name.startswith("LC_") or name in extra)
+        and not name.startswith("KABAN_")
+    }
+
+
 def command_env(base: Mapping[str, str], ctx: RunContext) -> dict[str, str]:
-    """The dispatcher's environment without `KABAN_*`, then `env`, then Kaban's."""
-    env = {name: value for name, value in base.items() if not name.startswith("KABAN_")}
+    """A minimal environment, then the profile's `env`, then Kaban's settings."""
+    env = inherited(base, ctx.profile.inherit_env)
     env.update(ctx.profile.env)
     env.update(
         {
@@ -148,6 +171,10 @@ class CommandAdapter:
         except OSError as error:
             reason = error.strerror or str(error) or type(error).__name__
             raise StartFailed(hide_tokens(reason)[:200]) from None
+        started = await asyncio.to_thread(start_time, process.pid)
+        if started is not None:
+            with contextlib.suppress(OSError):
+                write_record(ctx.run_dir, process.pid, started)
         self._log.emit(
             "command.started",
             f"started {argv[0]}",
@@ -160,3 +187,17 @@ class CommandAdapter:
             run_dir=str(ctx.run_dir),
         )
         return CommandHandle(process, kill_wait=1.0)
+
+    async def leftover(self, run_dir: Path) -> int | None:
+        record = read_record(run_dir)
+        if record is None:
+            return None
+        pgid, started = record
+        if not group_alive(pgid):
+            return None
+        if await asyncio.to_thread(start_time, pgid) != started:
+            return None  # the id was reused: someone else's process
+        return pgid
+
+    async def end_leftover(self, pgid: int, grace: float) -> bool:
+        return await end_group(pgid, grace)

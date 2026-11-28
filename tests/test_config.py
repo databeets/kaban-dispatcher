@@ -394,15 +394,23 @@ def test_token_anywhere_in_the_file(tmp_path: Path) -> None:
     assert pasted not in error.message
 
 
-def test_plain_http_to_another_host_with_a_token(tmp_path: Path) -> None:
-    data = with_token_file(
-        tmp_path, make_token().encode(), server={"url": "http://kaban.example:4100"}
-    )
+@pytest.mark.parametrize(
+    "url", ["http://kaban.example:4100", "http://[::1]:4100", "http://10.0.0.1:4100"]
+)
+def test_plain_http_to_another_host_with_a_token(tmp_path: Path, url: str) -> None:
+    data = with_token_file(tmp_path, make_token().encode(), server={"url": url})
     assert refused(tmp_path, data).key == "server.url"
 
 
 @pytest.mark.parametrize(
-    "url", ["http://localhost:4100", "http://[::1]:4100/", "https://kaban.example"]
+    "url",
+    [
+        "http://localhost:4100",
+        "http://LOCALHOST:4100/",
+        "http://127.0.0.1:4100",
+        "https://kaban.example",
+        "https://[::1]:4100",
+    ],
 )
 def test_safe_addresses_with_a_token(tmp_path: Path, url: str) -> None:
     data = with_token_file(tmp_path, make_token().encode(), server={"url": url})
@@ -483,12 +491,61 @@ def test_settings_json_for_c(tmp_path: Path) -> None:
                 "max_parallel": 1,
                 "output_limit": 1_048_576,
                 "env": {},
+                "inherit_env": [],
             }
         },
     }
     found = settings_json(settings)
     assert found == expected
     assert token not in repr(found)
+
+
+def test_shared_configuration_file_is_refused(tmp_path: Path) -> None:
+    path = write(tmp_path, base())
+    for mode in (0o644, 0o620, 0o604):
+        path.chmod(mode)
+        with pytest.raises(ConfigError) as caught:
+            load_config(path)
+        assert str(path) in caught.value.message
+    path.chmod(0o600)
+    load_config(path)
+
+
+@pytest.mark.parametrize("which", ["server", "reporter"])
+def test_shared_token_files_are_refused(tmp_path: Path, which: str) -> None:
+    data = with_token_file(tmp_path, make_token().encode())
+    (tmp_path / "r.token").write_text(make_token())
+    data["profiles"]["stand-in"]["reporter_token_file"] = "r.token"
+    name, key = (
+        ("d.token", "server.token_file")
+        if which == "server"
+        else ("r.token", "profiles.stand-in.reporter_token_file")
+    )
+    (tmp_path / name).chmod(0o640)
+    error = refused(tmp_path, data)
+    assert error.key == key and str(tmp_path / name) in error.message
+
+
+def test_settings_hide_env_values(tmp_path: Path) -> None:
+    data = profile_with(env={"HARNESS_MODE": "plan", "API_HINT": "visible?"})
+    data["profiles"]["stand-in"]["inherit_env"] = ["SSH_AUTH_SOCK"]
+    settings, _ = load_config(write(tmp_path, data))
+    found = settings_json(settings)["profiles"]["stand-in"]
+    assert found["env"] == {"HARNESS_MODE": "***", "API_HINT": "***"}
+    assert found["inherit_env"] == ["SSH_AUTH_SOCK"]
+    assert "visible?" not in repr(settings_json(settings))
+
+
+@pytest.mark.parametrize(
+    ("value", "key"),
+    [
+        (["KABAN_TOKEN"], "profiles.stand-in.inherit_env[0]"),
+        (["OK", "1BAD"], "profiles.stand-in.inherit_env[1]"),
+        ("SSH_AUTH_SOCK", "profiles.stand-in.inherit_env"),
+    ],
+)
+def test_inherit_env_errors(tmp_path: Path, value: Any, key: str) -> None:
+    assert refused(tmp_path, profile_with(inherit_env=value)).key == key
 
 
 # -- the program lookup -------------------------------------------------------
