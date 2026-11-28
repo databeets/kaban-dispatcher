@@ -1,0 +1,161 @@
+"""Which cards are claimed: the candidate rules, as pure functions over parsed JSON."""
+
+import re
+from collections.abc import Callable, Collection, Mapping, Sequence
+from dataclasses import dataclass, field
+
+from kaban_dispatcher.model import Card, Lane, Workflow
+
+_SAFE_SKILL = re.compile(r"[A-Za-z0-9_][A-Za-z0-9._-]*")
+
+type CardKey = tuple[str, str]
+type VisitKey = tuple[str, str, int]
+type RunKey = tuple[str, str, str]
+type SkillLookup = Callable[[str | None], bytes | None]
+
+
+def safe_skill_name(name: str) -> bool:
+    """Letters, digits, `.`, `_` and `-`, not starting with `.`, not holding `..`."""
+    return _SAFE_SKILL.fullmatch(name) is not None and ".." not in name
+
+
+def served_lane(
+    workflow: Workflow, slug: str, profiles: Collection[str]
+) -> Lane | None:
+    """The lane, when it is an `agent` lane whose runner names a profile exactly."""
+    lane = workflow.lanes.get(slug)
+    if lane is None or lane.kind != "agent" or lane.runner not in profiles:
+        return None
+    return lane
+
+
+def is_blocked(card: Card, cards_by_id: Mapping[str, Card], workflow: Workflow) -> bool:
+    """Whether any card it depends on is not in a lane of kind `done`."""
+    for dependency in card.depends_on:
+        other = cards_by_id.get(dependency)
+        if other is None or workflow.lane_kind(other.lane) != "done":
+            return True
+    return False
+
+
+@dataclass
+class Slots:
+    """Runs in progress, in all and per profile, against their limits."""
+
+    max_runs: int
+    max_parallel: Mapping[str, int]
+    in_progress: dict[str, int] = field(default_factory=dict)
+
+    def free(self, profile: str) -> bool:
+        total = sum(self.in_progress.values())
+        mine = self.in_progress.get(profile, 0)
+        return total < self.max_runs and mine < self.max_parallel.get(profile, 0)
+
+    def take(self, profile: str) -> None:
+        self.in_progress[profile] = self.in_progress.get(profile, 0) + 1
+
+
+@dataclass(frozen=True)
+class Claim:
+    card: Card
+    lane: Lane
+    skill: bytes
+
+
+@dataclass(frozen=True)
+class Skip:
+    card: Card
+    lane: Lane
+    reason: str  # has-run, blocked, skill-missing, no-slot
+
+
+@dataclass(frozen=True)
+class CatchUp:
+    card: Card
+    lane: Lane
+
+
+type Action = Claim | Skip | CatchUp
+
+
+@dataclass(frozen=True)
+class View:
+    """What the dispatcher knows of its own work when it decides."""
+
+    actor: str
+    profiles: Collection[str]
+    held: Collection[CardKey]
+    claiming: Collection[CardKey]
+    attempted: Collection[VisitKey]
+    caught_up: Collection[RunKey]
+    stopping: bool
+
+
+def plan_board(
+    board: str,
+    workflow: Workflow,
+    cards: Sequence[Card],
+    view: View,
+    slots: Slots,
+    skill_lookup: SkillLookup,
+    only: str | None = None,
+) -> list[Action]:
+    """The actions for a board's cards in served lanes, by ascending card number.
+
+    `slots` is updated for every claim planned. With `only`, just that card is
+    considered; the other cards still count for its dependencies.
+    """
+    cards_by_id = {card.id: card for card in cards}
+    actions: list[Action] = []
+    for card in sorted(cards, key=lambda card: card.number):
+        if only is not None and card.id != only:
+            continue
+        lane = served_lane(workflow, card.lane, view.profiles)
+        if lane is None:
+            continue
+        action = decide(
+            board, card, lane, cards_by_id, workflow, view, slots, skill_lookup
+        )
+        if action is not None:
+            actions.append(action)
+            if isinstance(action, Claim):
+                assert lane.runner is not None
+                slots.take(lane.runner)
+    return actions
+
+
+def decide(
+    board: str,
+    card: Card,
+    lane: Lane,
+    cards_by_id: Mapping[str, Card],
+    workflow: Workflow,
+    view: View,
+    slots: Slots,
+    skill_lookup: SkillLookup,
+) -> Action | None:
+    """The steps of design decision 5 for one card in a served lane."""
+    key = (board, card.id)
+    run = card.run
+    if key in view.held:
+        return None
+    if run is not None and run.claimed_by == view.actor:
+        if run.open:
+            return None  # its own run that it does not hold: the lost-run rule
+        if (board, card.id, run.id) not in view.caught_up:
+            return CatchUp(card, lane)
+    if run is not None:
+        return Skip(card, lane, "has-run")
+    if key in view.claiming or (board, card.id, card.lane_revision) in view.attempted:
+        return None
+    if is_blocked(card, cards_by_id, workflow):
+        return Skip(card, lane, "blocked")
+    skill = skill_lookup(lane.skill)
+    if skill is None:
+        return Skip(card, lane, "skill-missing")
+    assert lane.runner is not None
+    if not slots.free(lane.runner):
+        return Skip(card, lane, "no-slot")
+    if view.stopping:
+        return None
+    return Claim(card, lane, skill)
