@@ -31,12 +31,22 @@ In each element of `command`, `{board}`, `{card}`, `{run}`, `{lane}`, `{run_dir}
 - **THEN** `S` records the arguments `build`, `--card=<id>`, `r1`, `work`, the value of its `KABAN_RUN_DIR`, the value of its `KABAN_SKILL_FILE` and `{card}`
 
 ### Requirement: Environment of the command
-The command's environment SHALL be the dispatcher's own environment without any variable whose name starts with `KABAN_`, then the profile's `env`, then the variables of "Kaban settings for the command".
+The command's environment SHALL hold only: `PATH`, `HOME`, `USER`, `LOGNAME`, `SHELL`, `LANG`, every `LC_*` variable, `TMPDIR` and `TERM`, from the dispatcher's own environment where set; then each name of the profile's `inherit_env` that the dispatcher's environment sets, with its value; then the profile's `env`; then the variables of "Kaban settings for the command". Nothing else SHALL reach it.
 
-#### Scenario: Inherited settings are dropped, others kept
-- **GIVEN** `C` with `env = { HARNESS_MODE = "test" }` in `stand-in`, and the dispatcher was started with `KABAN_TOKEN_FILE=/nowhere`, `KABAN_PORT=1` and `CHECK_MARK=kept` in its environment
+#### Scenario: A secret of the dispatcher's does not reach the command
+- **GIVEN** the dispatcher was started with `PATH` and `HOME` set, `SECRET_MARK=hidden`, `KABAN_TOKEN_FILE=/nowhere` and `KABAN_PORT=1` in its environment
 - **WHEN** card `<id>` is moved to `work`
-- **THEN** `S` records `CHECK_MARK=kept`, `HARNESS_MODE=test` and the same `PATH` as the dispatcher's, and no `KABAN_TOKEN_FILE` and no `KABAN_PORT`
+- **THEN** `S` records the same `PATH` and `HOME` as the dispatcher's, and no `SECRET_MARK`, no `KABAN_TOKEN_FILE` and no `KABAN_PORT`, and no value `hidden`
+
+#### Scenario: A name in inherit_env is passed on
+- **GIVEN** `C` with `inherit_env = ["CHECK_MARK", "NOT_SET_MARK"]` in `stand-in`, and the dispatcher was started with `CHECK_MARK=kept` and without `NOT_SET_MARK` in its environment
+- **WHEN** card `<id>` is moved to `work`
+- **THEN** `S` records `CHECK_MARK=kept` and no `NOT_SET_MARK` variable
+
+#### Scenario: The exact set of names
+- **GIVEN** `C` with `env = { HARNESS_MODE = "test" }` in `stand-in`, and the dispatcher was started with an environment holding exactly `PATH`, `HOME`, `LANG=C.UTF-8`, `LC_CTYPE=C.UTF-8`, `OTHER_MARK=1` and `KABAN_ACTOR=owner`, plus only what the launcher of the program (such as `uv run`) adds of names outside the list of this requirement
+- **WHEN** card `<id>`, created without a budget, is moved to `work`
+- **THEN** the names `S` records are exactly `PATH`, `HOME`, `LANG`, `LC_CTYPE`, `HARNESS_MODE`, `KABAN_URL`, `KABAN_BOARD`, `KABAN_CARD`, `KABAN_RUN`, `KABAN_LANE`, `KABAN_LANE_REVISION`, `KABAN_RUNNER`, `KABAN_ACTOR`, `KABAN_SKILL`, `KABAN_SKILL_FILE` and `KABAN_RUN_DIR`, apart from names the operating system itself adds to every process it starts (such as `__CF_USER_TEXT_ENCODING` on macOS: the names that also appear in a process the checker starts itself with an empty environment), and `KABAN_ACTOR` is `agent:stand-in`
 
 ### Requirement: Kaban settings for the command
 The command SHALL get `KABAN_URL` (the server address without a trailing `/`), `KABAN_BOARD`, `KABAN_CARD`, `KABAN_RUN`, `KABAN_LANE`, `KABAN_LANE_REVISION`, `KABAN_RUNNER` (the profile's name), `KABAN_ACTOR` (the profile's `reporter`), `KABAN_RUN_DIR` and `KABAN_SKILL_FILE` (absolute paths).
@@ -119,8 +129,16 @@ The command SHALL be started as the leader of a new process group, apart from th
 - **WHEN** card `<id>` is moved to `work`
 - **THEN** `S` records a process group id equal to its own process id, and different from the dispatcher's process group
 
+### Requirement: The started process is recorded
+Once the command has started, the dispatcher SHALL write `process.json` (mode 0600) into the run folder: a JSON object with `pgid`, the command's process group id, and `start_time`, that process's start time as the operating system reports it, to the finest unit it gives, a text compared only for equality. The record SHALL NOT be removed when the run ends.
+
+#### Scenario: The record names the command
+- **GIVEN** the dispatcher is running and `S` sleeps
+- **WHEN** card `<id>` is moved to `work` and 3 seconds pass
+- **THEN** the run folder holds `process.json` with mode 0600, parsing to an object whose `pgid` equals the process group id `S` recorded and whose `start_time` is a non-empty string
+
 ### Requirement: Output file
-The command's standard output and standard error SHALL both be written, as received, to `output.log` in the run folder, up to the profile's `output_limit` bytes. Beyond it the rest SHALL be read and dropped, and one line `[kaban-dispatcher: output truncated at <limit> bytes]` appended.
+The command's standard output and standard error SHALL both be written, as received, to `output.log` in the run folder, up to the profile's `output_limit` bytes. Beyond it the rest SHALL be read and dropped, and one line `[kaban-dispatcher: output truncated at <limit> bytes]` and a line feed appended, after a line feed of its own when the kept output does not end with one.
 
 #### Scenario: Output is kept
 - **GIVEN** the dispatcher is running and `S` writes `out-line` and a line feed to standard output and `err-line` and a line feed to standard error, then reports `done`
@@ -128,9 +146,14 @@ The command's standard output and standard error SHALL both be written, as recei
 - **THEN** the run folder's `output.log` holds both lines
 
 #### Scenario: Output is capped
-- **GIVEN** `C` with `output_limit = 1024` in `stand-in`, the dispatcher is running, and `S` writes 100,000 bytes to standard output and then reports `done`
+- **GIVEN** `C` with `output_limit = 1024` in `stand-in`, the dispatcher is running, and `S` writes 100,000 bytes `x` to standard output, with no line feed, and then reports `done`
 - **WHEN** card `<id>` is moved to `work` and 5 seconds pass
-- **THEN** the run is `done`, `S` was not held up writing, and `output.log` holds the first 1,024 bytes `S` wrote followed by the line `[kaban-dispatcher: output truncated at 1024 bytes]`
+- **THEN** the run is `done`, `S` was not held up writing, and `output.log` is exactly 1,024 bytes `x`, a line feed, `[kaban-dispatcher: output truncated at 1024 bytes]` and a line feed
+
+#### Scenario: Output cut after a line feed gets no extra one
+- **GIVEN** `C` with `output_limit = 1024` in `stand-in`, the dispatcher is running, and `S` writes 1,023 bytes `x`, a line feed and then 5,000 bytes `y` to standard output, and then reports `done`
+- **WHEN** card `<id>` is moved to `work` and 5 seconds pass
+- **THEN** `output.log` is exactly 1,023 bytes `x`, a line feed, `[kaban-dispatcher: output truncated at 1024 bytes]` and a line feed
 
 ### Requirement: Output stays off the board
 The command's output SHALL NOT be written onto the card, into a comment, into a run's note, or into the log.
@@ -157,7 +180,7 @@ When the command cannot be started, the dispatcher SHALL NOT report `running`, a
 - **THEN** the run has `state` `"failed"`, `started` `null` and a `note` that contains `could not be started`, and the log has a `command.start-failed` line for it
 
 ### Requirement: Time limit
-A command still running `timeout` seconds after its start SHALL be ended ("Ending a command"), and the log SHALL have a `command.stopping` line with `reason` `timeout`.
+A command still running `timeout` seconds after the moment the dispatcher started its process SHALL be ended ("Ending a command"), and the log SHALL have a `command.stopping` line with `reason` `timeout`.
 
 #### Scenario: A hanging command is ended
 - **GIVEN** `C` with `timeout = 2` in `stand-in`, the dispatcher is running, and `S` sleeps
@@ -176,6 +199,14 @@ To end a command, the dispatcher SHALL send `SIGTERM` to its process group, and,
 - **GIVEN** `C` with `timeout = 2` in `stand-in`, the dispatcher is running, and `S` starts a child process that ignores `SIGTERM` and sleeps, records the child's process id, and sleeps
 - **WHEN** card `<id>` is moved to `work` and 6 seconds pass
 - **THEN** neither `S` nor its child process is running, and the run has `state` `"failed"`
+
+### Requirement: Processes left behind by the command
+When the command's first process has exited and other processes of its group are left, the dispatcher SHALL end the group as "Ending a command" states, log one `command.group-ended` line for the run, and handle the outcome once the group is gone.
+
+#### Scenario: A child left running after the command exits
+- **GIVEN** the dispatcher is running, and `S` starts a child process that sleeps, records the child's process id, and exits 3
+- **WHEN** card `<id>` is moved to `work` and `kill_grace` plus 3 seconds pass
+- **THEN** the child process is not running, the log has exactly one `command.group-ended` line for the run, and the run has `state` `"failed"` with a `note` that contains `exit status 3`
 
 ### Requirement: A run that ends while its command runs
 When a run the dispatcher holds ends while its command is still running, by a report or by a move of the card, the command SHALL be given `exit_grace` seconds to end by itself and SHALL then be ended, with a `command.stopping` line with `reason` `run-ended`.

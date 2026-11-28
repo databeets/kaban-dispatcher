@@ -14,6 +14,14 @@ Every line the dispatcher writes on standard error SHALL be one JSON object foll
 - **WHEN** card `<id>` is moved to `work`, 3 seconds pass, and the dispatcher is signalled
 - **THEN** every line of standard error parses as a JSON object with the keys `at`, `level`, `event`, `board`, `card`, `run` and `message`, `at` matching `^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\.[0-9]{3}Z$`, and the lines are in the order of their `at`
 
+### Requirement: The log is ASCII
+Every character of a log line outside printable ASCII (U+0020 to U+007E) SHALL be written as a JSON `\u` escape, a character beyond U+FFFF as its two escaped surrogate halves. Standard error and `log_file` SHALL receive nothing but such lines, an internal error included.
+
+#### Scenario: Line and direction characters from the board are escaped
+- **GIVEN** the workflow of `build` is `W` in which the lane `work` has the skill made of the letters `do`, then U+202E (RIGHT-TO-LEFT OVERRIDE), then U+00E9, then `x`, and the dispatcher is running
+- **WHEN** card `<id>` is moved to `work` and 3 seconds pass, and the dispatcher is signalled
+- **THEN** every byte of every log line is a line feed or between 0x20 and 0x7E, and the log has a `card.skipped` line for `<id>` with `reason` `"skill-missing"` whose `skill`, once parsed, holds U+202E and U+00E9
+
 ### Requirement: The log file
 When `log_file` is set, the dispatcher SHALL also append every line, as written on standard error, to that file, creating it with mode 0600 if missing and keeping what it already holds.
 
@@ -22,8 +30,16 @@ When `log_file` is set, the dispatcher SHALL also append every line, as written 
 - **WHEN** the dispatcher is started and signalled 3 seconds later
 - **THEN** `F/dispatcher.log` starts with that line, and the lines after it equal the lines of standard error
 
+### Requirement: A log file that cannot be written
+When writing to `log_file` first fails, the dispatcher SHALL write one `log.file-failed` line at `error`, naming the file in its `path` and `message`, on standard error, once in its life, and SHALL keep running and logging on standard error.
+
+#### Scenario: The log file is a folder
+- **GIVEN** `C` with `log_file = "dispatcher.log"`, and `F/dispatcher.log` is a folder
+- **WHEN** the dispatcher is started and card `<id>` is moved to `work`
+- **THEN** within 3 seconds the card has a run claimed by `dispatcher`, the dispatcher is still running, and standard error has exactly one `log.file-failed` line, whose `message` contains the path of `F/dispatcher.log`, followed by further log lines
+
 ### Requirement: Lifecycle events
-The log SHALL have `dispatcher.started` (`version`, `actor`, `pid`, `settings`) once per start after the configuration is valid, `dispatcher.stopping` (`reason`: `signal`, `token-refused` or `internal-error`; `signal`) when a stop begins, and `dispatcher.stopped` (`exit_status`) as the last line after any `dispatcher.started`; `usage.error` and `config.invalid` (`key`) at level `error`.
+The log SHALL have `dispatcher.started` (`version`, `actor`, `pid`, `settings`) once per start after the configuration is valid, `dispatcher.stopping` (`reason`: `signal`, `token-refused` or `internal-error`; `signal`) when a stop begins, and `dispatcher.stopped` (`exit_status`) as the last line after any `dispatcher.started`; `usage.error`, `config.invalid` (`key`) and `log.file-failed` (`path`) at level `error`.
 
 #### Scenario: Start and stop
 - **GIVEN** the server is running
@@ -49,7 +65,7 @@ The log SHALL have `server.reachable` when the server first answers and after it
 - **THEN** the log has at least one `sweep.started` line with `trigger` `"interval"`
 
 ### Requirement: Dispatch events
-The log SHALL have `board.dropped`, `board.skipped` (`reason`: `not-dispatcher` or `board-missing`), `card.skipped` (`lane`, `lane_revision`, `runner`, `skill`, `reason`: `has-run`, `blocked`, `no-slot` or `skill-missing`), `run.claimed` (`lane`, `lane_revision`, `runner`, `skill`, `reporter`, `adopted`) and `claim.refused` (`lane`, `lane_revision`, `status`, `reason`), at `info` but `warn` for `board.skipped` and for a `claim.refused` that is not 409.
+The log SHALL have `board.dropped`, `board.skipped` (`reason`: `not-dispatcher`, `board-missing`), `card.skipped` (`lane`, `lane_revision`, `runner`, `skill`, `reason`: `has-run`, `blocked`, `no-slot`, `skill-missing`), `run.claimed` (`lane`, `lane_revision`, `runner`, `skill`, `reporter`, `adopted`), `claim.refused` (`lane`, `lane_revision`, `status`, `reason`) and `claim.given-up` (`lane`, `lane_revision`), at `info`; `board.skipped`, `claim.given-up` and a non-409 `claim.refused` at `warn`.
 
 #### Scenario: A claim line
 - **GIVEN** the dispatcher is running
@@ -57,7 +73,7 @@ The log SHALL have `board.dropped`, `board.skipped` (`reason`: `not-dispatcher` 
 - **THEN** the log has a `run.claimed` line with `board` `"build"`, `card` `"<id>"`, `run` `"r1"`, `lane` `"work"`, `lane_revision` 2, `runner` `"stand-in"`, `skill` `"do-work"`, `reporter` `"agent:stand-in"` and `adopted` `false`
 
 ### Requirement: Command events
-The log SHALL have `command.started` (`pid`, `command`, `workdir`, `run_dir`), `command.start-failed` at `error`, `run.running`, `command.stopping` (`reason`: `timeout`, `run-ended` or `dispatcher-stopping`), `command.killed` at `warn`, `output.truncated` (`limit`) and `command.ended` (`exit_status`, `signal`, `seconds`).
+The log SHALL have `command.started` (`pid`, `command`, `workdir`, `run_dir`), `command.start-failed` at `error`, `run.running`, `command.stopping` (`reason`: `timeout`, `run-ended`, `dispatcher-stopping` or `restarted`; `pid`), `command.killed` at `warn`, `command.group-ended` (`pid`), `output.truncated` (`limit`) and `command.ended` (`exit_status`, `signal`, `seconds`).
 
 #### Scenario: Command lines
 - **GIVEN** the dispatcher is running and `S` exits 3
@@ -65,12 +81,15 @@ The log SHALL have `command.started` (`pid`, `command`, `workdir`, `run_dir`), `
 - **THEN** the log has, for run `r1`, a `command.started` line whose `pid` is `S`'s process id and whose `command` is the list of arguments `S` received with its program first, and a `command.ended` line with `exit_status` 3 and `signal` `null`
 
 ### Requirement: Outcome events
-The log SHALL have `run.ended` (`state`, `end_reason`, `ended_by`) when a run it holds or catches up has ended, `run.reported` (`state`, `reason`) for each report it makes, `report.refused` (`status`, `reason`), `run.unreported` at `error`, `card.moved` (`outcome`, `from`, `to`), `move.skipped` (`outcome`, `reason`: `no-target`, `card-moved`, `card-elsewhere` or `board-deleted`) and `move.refused` (`outcome`, `to`, `status`) at `warn`.
+The log SHALL have `run.ended` (`state`, `end_reason`, `ended_by`) when a run it holds or catches up has ended, `card.moved` (`outcome`, `from`, `to`), `move.skipped` (`outcome`, `reason`: `no-target`, `card-moved`, `card-elsewhere` or `board-deleted`) and `move.refused` (`outcome`, `to`, `status`, `reason`) at `warn`.
 
 #### Scenario: Outcome lines
 - **GIVEN** the dispatcher is running and `S` reports `done`
 - **WHEN** card `<id>` is moved to `work` and 3 seconds pass
 - **THEN** the log has, for run `r1`, a `run.ended` line with `state` `"done"`, `end_reason` `"reported"` and `ended_by` `"agent:stand-in"`, and then a `card.moved` line with `outcome` `"done"` and `to` `"review"`
+
+### Requirement: Report events
+The log SHALL have `run.reported` (`state`, `reason`) for each report the dispatcher makes, `report.refused` (`status`, `reason`) at `info` when `reason` is `run-ended` and at `warn` otherwise, and `run.internal-error` (`error_type`, `error`) and `run.unreported` at `error`.
 
 #### Scenario: A failed report line
 - **GIVEN** the dispatcher is running and `S` exits 3

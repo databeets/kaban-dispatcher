@@ -15,12 +15,17 @@ The dispatcher SHALL learn and change the boards' state only through HTTP reques
 - **THEN** the card is in `review`, and every request the relay recorded from the dispatcher has a path that starts with `/api/v1/`
 
 ### Requirement: One event stream
-While it runs, the dispatcher SHALL keep exactly one connection to `GET /api/v1/events/stream`, without a board filter, and SHALL ignore events of boards it does not serve.
+While it runs, the dispatcher SHALL keep exactly one connection to `GET /api/v1/events/stream`, without a board filter, and SHALL ignore events of boards it does not serve. Messages it does not act on, such as `stream.ping` and `card.commented`, SHALL be ignored without a log line.
 
 #### Scenario: One stream connection
 - **GIVEN** `C` with `boards = ["build"]`, a second board `spare` exists, and the dispatcher runs through a relay that records every request
 - **WHEN** 5 seconds pass
 - **THEN** the relay has seen exactly one open request to `/api/v1/events/stream`, with no query
+
+#### Scenario: A comment is ignored silently
+- **GIVEN** the dispatcher is running and a card `<c>` on `build` is in `todo`
+- **WHEN** the owner adds a comment to `<c>` and 3 seconds pass
+- **THEN** no line of the log has `card` `"<c>"`, and the card has no runs
 
 ### Requirement: Token on writes only
 With a token file named, the dispatcher SHALL send `Authorization: Bearer <token>` on every `POST` it makes and on `GET /api/v1/whoami`, and SHALL send no `Authorization` header on any other `GET`, the event stream included.
@@ -68,12 +73,20 @@ A request other than the event stream SHALL count as failed when its whole answe
 - **THEN** within 2 seconds of the sweep's request the log has a `request.failed` line for it with `status` `null`, and the dispatcher keeps running
 
 ### Requirement: What counts as passing trouble
-No connection, no answer within the time limit, a 5xx answer, and an answer that is not JSON SHALL count as passing trouble. Each failed request SHALL be logged once as `request.failed`, with the answer's status or `null`.
+No connection, no answer within the time limit, a 5xx answer (a 503 from `GET /api/v1/whoami` while the server's tokens file is unusable included), and an answer that is not JSON SHALL count as passing trouble. Each failed request SHALL be logged once as `request.failed`, with the answer's status or `null`.
 
 #### Scenario: A server error is logged and lived through
 - **GIVEN** the dispatcher runs through a relay that answers the next request to `GET /api/v1/boards/build/workflow` with 503
 - **WHEN** a sweep runs, and the next one runs
 - **THEN** the log has a `request.failed` line with `status` 503, and the dispatcher is still running after the next sweep
+
+### Requirement: Only a 404 means a board is gone
+A read answered 404 for a board SHALL be handled as "A board or card gone under a request" (`run-dispatch`) states. Any other refused read (a 4xx other than 401 and 404) SHALL count as passing trouble: one `request.failed` line, no `board.skipped` or `board.dropped` line, and the read is made again at the next sweep or retry.
+
+#### Scenario: A refused workflow read is passing trouble
+- **GIVEN** `C` with `boards = ["build"]`, and the dispatcher runs through a relay that answers the first two requests to `GET /api/v1/boards/build/workflow` itself with 403 and `{"error": "not allowed"}`
+- **WHEN** card `<id>` is moved to `work` and `sweep_interval` plus 3 seconds pass
+- **THEN** the log has a `request.failed` line with `path` `"/api/v1/boards/build/workflow"` and `status` 403, no `board.skipped` and no `board.dropped` line, and the card has a run claimed by `dispatcher`
 
 ### Requirement: Failed reports are retried
 A `running` or `failed` report, and the read of a run after its command ended, that meet passing trouble SHALL be tried again after the delays of "Reconnect delays", until answered, while the dispatcher runs or until its stop deadline. A sweep that meets passing trouble SHALL end and wait for the next.
@@ -92,7 +105,7 @@ Passing trouble with the server SHALL NOT end, signal or hold up a running comma
 - **THEN** `S` has received no signal, and after the server's new start the run is still `running`
 
 ### Requirement: Refusals are not retried
-An answer with a 4xx status other than 401 SHALL NOT be sent again, and SHALL be handled as the `run-dispatch` and `run-outcomes` specs state for that request.
+A claim, report or move answered with a 4xx status other than 401 SHALL NOT be sent again, and SHALL be handled as the `run-dispatch` and `run-outcomes` specs state for that request.
 
 #### Scenario: A refused claim is sent once
 - **GIVEN** the dispatcher runs through a relay that records every request and answers every claim itself, without passing it on, with 409 and `{"error": "not in an agent lane", "reason": "not-agent-lane"}`
