@@ -160,7 +160,7 @@ At its start-up sweep, for each open run of its own that it reports `failed` as 
 - **AND** the `run.changed` event that ended `r1` came after `S` recorded `SIGTERM`, and the card has no run but `r1` until the owner moves it to `work` again
 
 #### Scenario: A reused process id is left alone
-- **GIVEN** the dispatcher is running, `S` sleeps, card `<id>` was moved to `work` and its run `r1` is `running`, the dispatcher is then killed with `SIGKILL` and its `S` ended by the checker, and the checker writes the process group id of a sleeping process of its own into the `pgid` of `r1`'s `process.json`, keeping `start_time`
+- **GIVEN** the dispatcher is running, `S` sleeps, card `<id>` was moved to `work` and its run `r1` is `running`, the dispatcher is then killed with `SIGKILL` and its `S` ended by the checker, and the checker starts a sleeping process of its own in a process group of its own and writes that group's id into the `pgid` of `r1`'s `process.json`, keeping `start_time`, whatever second either process started in
 - **WHEN** the dispatcher is started again and 5 seconds pass
 - **THEN** the checker's process has received no signal and is still running, and `r1` has `state` `"failed"` and a `note` that contains `restarted`
 

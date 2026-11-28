@@ -46,7 +46,7 @@ The command's environment SHALL hold only: `PATH`, `HOME`, `USER`, `LOGNAME`, `S
 #### Scenario: The exact set of names
 - **GIVEN** `C` with `env = { HARNESS_MODE = "test" }` in `stand-in`, and the dispatcher was started with an environment holding exactly `PATH`, `HOME`, `LANG=C.UTF-8`, `LC_CTYPE=C.UTF-8`, `OTHER_MARK=1` and `KABAN_ACTOR=owner`, plus only what the launcher of the program (such as `uv run`) adds of names outside the list of this requirement
 - **WHEN** card `<id>`, created without a budget, is moved to `work`
-- **THEN** the names `S` records are exactly `PATH`, `HOME`, `LANG`, `LC_CTYPE`, `HARNESS_MODE`, `KABAN_URL`, `KABAN_BOARD`, `KABAN_CARD`, `KABAN_RUN`, `KABAN_LANE`, `KABAN_LANE_REVISION`, `KABAN_RUNNER`, `KABAN_ACTOR`, `KABAN_SKILL`, `KABAN_SKILL_FILE` and `KABAN_RUN_DIR`, and `KABAN_ACTOR` is `agent:stand-in`
+- **THEN** the names `S` records are exactly `PATH`, `HOME`, `LANG`, `LC_CTYPE`, `HARNESS_MODE`, `KABAN_URL`, `KABAN_BOARD`, `KABAN_CARD`, `KABAN_RUN`, `KABAN_LANE`, `KABAN_LANE_REVISION`, `KABAN_RUNNER`, `KABAN_ACTOR`, `KABAN_SKILL`, `KABAN_SKILL_FILE` and `KABAN_RUN_DIR`, apart from names the operating system itself adds to every process it starts (such as `__CF_USER_TEXT_ENCODING` on macOS: the names that also appear in a process the checker starts itself with an empty environment), and `KABAN_ACTOR` is `agent:stand-in`
 
 ### Requirement: Kaban settings for the command
 The command SHALL get `KABAN_URL` (the server address without a trailing `/`), `KABAN_BOARD`, `KABAN_CARD`, `KABAN_RUN`, `KABAN_LANE`, `KABAN_LANE_REVISION`, `KABAN_RUNNER` (the profile's name), `KABAN_ACTOR` (the profile's `reporter`), `KABAN_RUN_DIR` and `KABAN_SKILL_FILE` (absolute paths).
@@ -130,7 +130,7 @@ The command SHALL be started as the leader of a new process group, apart from th
 - **THEN** `S` records a process group id equal to its own process id, and different from the dispatcher's process group
 
 ### Requirement: The started process is recorded
-Once the command has started, the dispatcher SHALL write `process.json` (mode 0600) into the run folder: a JSON object with `pgid`, the command's process group id, and `start_time`, that process's start time as the operating system reports it, a text compared only for equality. The record SHALL NOT be removed when the run ends.
+Once the command has started, the dispatcher SHALL write `process.json` (mode 0600) into the run folder: a JSON object with `pgid`, the command's process group id, and `start_time`, that process's start time as the operating system reports it, to the finest unit it gives, a text compared only for equality. The record SHALL NOT be removed when the run ends.
 
 #### Scenario: The record names the command
 - **GIVEN** the dispatcher is running and `S` sleeps

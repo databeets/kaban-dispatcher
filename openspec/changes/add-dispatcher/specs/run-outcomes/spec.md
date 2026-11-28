@@ -126,7 +126,7 @@ Every note the dispatcher writes SHALL start with `kaban-dispatcher: ` and conta
 When a `failed` report of the dispatcher is refused because the run has already ended, the dispatcher SHALL read the run and handle the outcome it holds.
 
 #### Scenario: Owner and dispatcher end the same run
-- **GIVEN** the dispatcher runs through a relay that holds each `report` request with `state` `failed` for 2 seconds before passing it on, and `S` exits 3
+- **GIVEN** `C` with `request_timeout = 5`, the dispatcher runs through a relay that holds each `report` request with `state` `failed` for 2 seconds before passing it on, and `S` exits 3
 - **WHEN** card `<id>` is moved to `work`, and as soon as `S` has exited the owner reports `failed` on the run directly to the server with the note `Stop.`
 - **THEN** the run has `note` `"Stop."` and `ended_by` `"owner"`, the log has a `report.refused` line for the run with `status` 409 and `reason` `"run-ended"`, and within 5 seconds of `S`'s exit the card is in `broken`
 

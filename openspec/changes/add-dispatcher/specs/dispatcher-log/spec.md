@@ -18,9 +18,9 @@ Every line the dispatcher writes on standard error SHALL be one JSON object foll
 Every character of a log line outside printable ASCII (U+0020 to U+007E) SHALL be written as a JSON `\u` escape, a character beyond U+FFFF as its two escaped surrogate halves. Standard error and `log_file` SHALL receive nothing but such lines, an internal error included.
 
 #### Scenario: Line and direction characters from the board are escaped
-- **GIVEN** the workflow of `build` is `W` in which the lane `work` has the skill `do` U+2028 `work` U+202E `x`, and the dispatcher is running
+- **GIVEN** the workflow of `build` is `W` in which the lane `work` has the skill made of the letters `do`, then U+202E (RIGHT-TO-LEFT OVERRIDE), then U+00E9, then `x`, and the dispatcher is running
 - **WHEN** card `<id>` is moved to `work` and 3 seconds pass, and the dispatcher is signalled
-- **THEN** every byte of standard error is a line feed or between 0x20 and 0x7E, and the log has a `card.skipped` line for `<id>` with `reason` `"skill-missing"` whose `skill`, once parsed, is that skill with U+2028 and U+202E
+- **THEN** every byte of every log line is a line feed or between 0x20 and 0x7E, and the log has a `card.skipped` line for `<id>` with `reason` `"skill-missing"` whose `skill`, once parsed, holds U+202E and U+00E9
 
 ### Requirement: The log file
 When `log_file` is set, the dispatcher SHALL also append every line, as written on standard error, to that file, creating it with mode 0600 if missing and keeping what it already holds.

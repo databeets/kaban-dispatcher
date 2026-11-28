@@ -284,11 +284,11 @@ A board named in `boards` that the server does not list, at start or after a del
 A 404 answer to a claim, a read or a move about a board or card the dispatcher was about to act on SHALL be logged once (`claim.refused` or `move.refused` with `status` 404, or `board.skipped` with `board-missing` for a board read in a sweep) and dropped, and SHALL NOT be retried or end the program.
 
 #### Scenario: The board goes before the claim arrives
-- **GIVEN** the dispatcher runs through a relay that holds every claim request for 2 seconds before passing it on
+- **GIVEN** `C` with `request_timeout = 5`, and the dispatcher runs through a relay that holds every claim request for 2 seconds before passing it on
 - **WHEN** card `<id>` is moved to `work`, and while its claim is held the owner deletes `build`
 - **THEN** the log has exactly one `claim.refused` line for `<id>` with `status` 404, `S` has not been started, the relay has seen exactly one claim request, and the dispatcher is still running
 
 #### Scenario: The board goes before the move arrives
-- **GIVEN** the dispatcher runs through a relay that holds every move request for 2 seconds before passing it on, and `S` reports `done`
+- **GIVEN** `C` with `request_timeout = 5`, the dispatcher runs through a relay that holds every move request for 2 seconds before passing it on, and `S` reports `done`
 - **WHEN** card `<id>` is moved to `work`, and while the outcome move is held the owner deletes `build`
 - **THEN** the log has exactly one `move.refused` line for `<id>` with `status` 404, the relay has seen exactly one move request, and the dispatcher is still running
