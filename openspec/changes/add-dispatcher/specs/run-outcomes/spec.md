@@ -110,7 +110,7 @@ When the command of a run it holds has ended and the run is still open, the disp
 - **THEN** within 3 seconds of `S`'s exit the run has `state` `"failed"` and a `note` that contains `exit status 0`
 
 ### Requirement: Notes say why
-Every note the dispatcher writes SHALL start with `kaban-dispatcher: ` and contain: `exit status <n>` for an exit without an outcome, `signal <NAME>` for a command killed by a signal, `time limit` for a command past `timeout`, `could not be started`, `stopped` when the dispatcher stopped, `restarted`, `lost track` for a run it no longer holds, or `internal error` for an error of its own while it held the run.
+Every note the dispatcher writes SHALL start with `kaban-dispatcher: ` and contain: `exit status <n>` for an exit without an outcome, `signal <NAME>` for a command killed by a signal, `time limit` for a command past `timeout`, `could not be started`, `stopped` when the dispatcher stopped, `restarted`, `lost track` for a run it no longer holds, `internal error` for an error of its own while it held the run, or `refused a read` and the status for a read the server refused.
 
 #### Scenario: Note for an exit status
 - **GIVEN** the dispatcher is running and `S` exits 3

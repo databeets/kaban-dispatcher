@@ -182,7 +182,7 @@ The program (the first element of `command`, with placeholders filled in as empt
 - **THEN** it is refused as a configuration error naming `profiles.stand-in.inherit_env`
 
 ### Requirement: Paths
-`state_dir`, `skills_dir`, `log_file`, `server.token_file`, and each profile's `workdir` and `reporter_token_file` SHALL be taken from the configuration file's folder when relative. `skills_dir` and every `workdir` SHALL be existing folders. `state_dir` SHALL be created, with mode 0700, if missing.
+`state_dir`, `skills_dir`, `log_file`, `server.token_file`, and each profile's `workdir` and `reporter_token_file` SHALL be taken from the configuration file's folder when relative. `skills_dir` and every `workdir` SHALL be existing folders. `state_dir` SHALL be created, with mode 0700, if missing, and every folder the dispatcher creates under it SHALL be created with mode 0700.
 
 #### Scenario: Paths follow the configuration, not the working directory
 - **GIVEN** an empty folder `G` other than `F`
@@ -198,6 +198,11 @@ The program (the first element of `command`, with placeholders filled in as empt
 - **GIVEN** `C` with `state_dir = "file.txt/state"` and `F/file.txt` a regular file
 - **WHEN** the dispatcher is started
 - **THEN** it is refused as a configuration error naming `state_dir`
+
+#### Scenario: Folders under the state directory are private
+- **GIVEN** the dispatcher is running and `S` sleeps
+- **WHEN** card `<id>` is moved to `work` and 3 seconds pass
+- **THEN** `F/state/runs`, `F/state/runs/build`, `F/state/runs/build/<id>` and `F/state/processes` each have mode 0700
 
 ### Requirement: Token files
 A token file SHALL hold exactly one token, `kaban_` and 64 lowercase hexadecimal characters, followed by at most one line break. A token file that cannot be read, or holds anything else, SHALL be refused as a configuration error whose message names the key and the file's path and holds nothing of the file's content.
@@ -218,7 +223,7 @@ A token file SHALL hold exactly one token, `kaban_` and 64 lowercase hexadecimal
 - **THEN** it is refused as a configuration error naming `profiles.stand-in.reporter_token_file`, whose message contains the file's path
 
 ### Requirement: Files only the user may use
-The configuration file, and every token file it names, SHALL be refused as a configuration error, naming the file's path (and for a token file its key), when its permissions let the group or others read or write it.
+The configuration file, and every token file it names, SHALL be checked as opened: it SHALL be refused as a configuration error, naming the file's path (and for a token file its key), when it is not a regular file, a folder included, or when its mode lets the group or others read or write it.
 
 #### Scenario: A token file others may read
 - **GIVEN** `F/d.token` holds a token, has mode 0644, and is named by `server.token_file`
@@ -229,6 +234,11 @@ The configuration file, and every token file it names, SHALL be refused as a con
 - **GIVEN** `C` has mode 0620
 - **WHEN** the dispatcher is started
 - **THEN** the exit status is 3, standard error is one `config.invalid` line whose `message` contains the path of `C`, and nothing was sent
+
+#### Scenario: A folder in place of a token file
+- **GIVEN** `F/d.token` is a folder with mode 0700, named by `server.token_file`, and `F/fifo.token` is a named pipe with mode 0600
+- **WHEN** the dispatcher is started, and again with `server.token_file = "fifo.token"`
+- **THEN** both are refused as configuration errors naming `server.token_file`, each `message` contains the file's path, and the two messages are the same apart from the path
 
 ### Requirement: No tokens in the configuration
 A string anywhere in the configuration file that contains `kaban_` followed by 64 hexadecimal characters SHALL be refused as a configuration error naming its key, and the message SHALL NOT contain that text.

@@ -7,7 +7,7 @@ Starts the harness for a claimed run through the one adapter of this change, a c
 ## ADDED Requirements
 
 ### Requirement: The command is started once per claim
-After each claim it makes or adopts, the dispatcher SHALL write the run folder and start the profile's command exactly once, within 2 seconds of the claim's answer. It SHALL start no command for a run it did not claim.
+After each claim it makes or adopts, the dispatcher SHALL write the run folder and start the profile's command exactly once, within 2 seconds of the claim's answer. It SHALL start no command for a run it did not claim. Between the start of the command and the writing of its process record, nothing SHALL interrupt the dispatcher's handling of the run without the command being ended.
 
 #### Scenario: One start for one claim
 - **GIVEN** the dispatcher is running and `S` sleeps
@@ -130,12 +130,25 @@ The command SHALL be started as the leader of a new process group, apart from th
 - **THEN** `S` records a process group id equal to its own process id, and different from the dispatcher's process group
 
 ### Requirement: The started process is recorded
-Once the command has started, the dispatcher SHALL write `process.json` (mode 0600) into the run folder: a JSON object with `pgid`, the command's process group id, and `start_time`, that process's start time as the operating system reports it, to the finest unit it gives, a text compared only for equality. The record SHALL NOT be removed when the run ends.
+When it starts the command, the dispatcher SHALL write the process record `<state_dir>/processes/<board>-<card>-<run>.json` (mode 0600): a JSON object with `pgid`, the command's process group id, and `start_time`, that process's start time as the operating system reports it, to the finest unit it gives, a text compared only for equality. It SHALL remove the record when the run's handling ends, and read it without following a symbolic link.
 
 #### Scenario: The record names the command
 - **GIVEN** the dispatcher is running and `S` sleeps
 - **WHEN** card `<id>` is moved to `work` and 3 seconds pass
-- **THEN** the run folder holds `process.json` with mode 0600, parsing to an object whose `pgid` equals the process group id `S` recorded and whose `start_time` is a non-empty string
+- **THEN** `F/state/processes/build-<id>-r1.json` exists with mode 0600, parsing to an object whose `pgid` equals the process group id `S` recorded and whose `start_time` is a non-empty string, and the run folder holds no such record
+
+#### Scenario: The record is removed when the run is handled
+- **GIVEN** the dispatcher is running and `S` reports `done`
+- **WHEN** card `<id>` is moved to `work` and 3 seconds pass
+- **THEN** the card is in `review` and `F/state/processes/build-<id>-r1.json` does not exist
+
+### Requirement: A record that cannot be written
+When the process record cannot be written, the dispatcher SHALL log one `command.record-failed` line at `warn` for the run and go on with the run as usual.
+
+#### Scenario: The records folder cannot be made
+- **GIVEN** `F/state` exists with mode 0700 and holds a regular file `processes`, and the dispatcher is running and `S` sleeps
+- **WHEN** card `<id>` is moved to `work` and 3 seconds pass
+- **THEN** the run is `running`, `S` has been started exactly once and received no signal, and the log has exactly one `command.record-failed` line for the run
 
 ### Requirement: Output file
 The command's standard output and standard error SHALL both be written, as received, to `output.log` in the run folder, up to the profile's `output_limit` bytes. Beyond it the rest SHALL be read and dropped, and one line `[kaban-dispatcher: output truncated at <limit> bytes]` and a line feed appended, after a line feed of its own when the kept output does not end with one.
