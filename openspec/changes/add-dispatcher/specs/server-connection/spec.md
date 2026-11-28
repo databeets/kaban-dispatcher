@@ -73,20 +73,28 @@ A request other than the event stream SHALL count as failed when its whole answe
 - **THEN** within 2 seconds of the sweep's request the log has a `request.failed` line for it with `status` `null`, and the dispatcher keeps running
 
 ### Requirement: What counts as passing trouble
-No connection, no answer within the time limit, a 5xx answer (a 503 from `GET /api/v1/whoami` while the server's tokens file is unusable included), and an answer that is not JSON SHALL count as passing trouble. Each failed request SHALL be logged once as `request.failed`, with the answer's status or `null`.
+No connection, no answer within the time limit, a 5xx answer (a 503 from `GET /api/v1/whoami` while the server's tokens file is unusable included), a 408 or 429 answer, and an answer that is not JSON SHALL count as passing trouble. Each failed request SHALL be logged once as `request.failed`, with the answer's status or `null`.
 
 #### Scenario: A server error is logged and lived through
 - **GIVEN** the dispatcher runs through a relay that answers the next request to `GET /api/v1/boards/build/workflow` with 503
 - **WHEN** a sweep runs, and the next one runs
 - **THEN** the log has a `request.failed` line with `status` 503, and the dispatcher is still running after the next sweep
 
-### Requirement: Only a 404 means a board is gone
-A read answered 404 for a board SHALL be handled as "A board or card gone under a request" (`run-dispatch`) states. Any other refused read (a 4xx other than 401 and 404) SHALL count as passing trouble: one `request.failed` line, no `board.skipped` or `board.dropped` line, and the read is made again at the next sweep or retry.
+### Requirement: A refused read
+A read answered 404 SHALL keep the meanings of "A board or card gone under a request" (`run-dispatch`). Any other refusal of a read, 401 apart (such as 400, 403 or 409), SHALL be logged as one `request.failed` line and not retried within that step: a sweep goes on with the next card or board, with no `board.skipped` or `board.dropped` line, and the next sweep reads afresh.
 
-#### Scenario: A refused workflow read is passing trouble
+#### Scenario: A refused workflow read is logged and the board kept
 - **GIVEN** `C` with `boards = ["build"]`, and the dispatcher runs through a relay that answers the first two requests to `GET /api/v1/boards/build/workflow` itself with 403 and `{"error": "not allowed"}`
 - **WHEN** card `<id>` is moved to `work` and `sweep_interval` plus 3 seconds pass
 - **THEN** the log has a `request.failed` line with `path` `"/api/v1/boards/build/workflow"` and `status` 403, no `board.skipped` and no `board.dropped` line, and the card has a run claimed by `dispatcher`
+
+### Requirement: A refused read in a held run
+When a read a held run's step needs is refused as "A refused read" states, the dispatcher SHALL end the run as for an internal error: the command, if running, ended as on a stop, and the run, if still open, reported `failed` with a note that contains `refused a read` and the status.
+
+#### Scenario: The card read after the claim is refused
+- **GIVEN** the dispatcher runs through a relay that answers every `GET /api/v1/boards/build/cards/<id>` itself with 403 and `{"error": "not allowed"}`, and passes every other request
+- **WHEN** card `<id>` is moved to `work` and `sweep_interval` plus 3 seconds pass
+- **THEN** the card has exactly one run, with `state` `"failed"`, `started` `null` and a `note` that contains `refused a read` and `403`, `S` has not been started, and the card is in `broken`
 
 ### Requirement: Failed reports are retried
 A `running` or `failed` report, and the read of a run after its command ended, that meet passing trouble SHALL be tried again after the delays of "Reconnect delays", until answered, while the dispatcher runs or until its stop deadline. A sweep that meets passing trouble SHALL end and wait for the next.

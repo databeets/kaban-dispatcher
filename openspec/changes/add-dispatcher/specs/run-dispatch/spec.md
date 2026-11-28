@@ -226,7 +226,7 @@ At every sweep, the dispatcher SHALL report `failed` every run that a card on an
 - **THEN** that run has `state` `"failed"` and `ended_by` `"dispatcher"`
 
 ### Requirement: A claim without an answer
-When a claim meets passing trouble (no connection, no answer within `request_timeout`, a 5xx, or an answer that is not JSON), the dispatcher SHALL send the same claim once more after `retry_initial` seconds. A 409 `run-exists` to any claim, whose `run` has `claimed_by` its actor, `state` `claimed` and `started` `null`, SHALL be taken as its own claim, logged as `run.claimed` with `adopted` `true`.
+When a claim meets passing trouble (as `server-connection` defines it), the dispatcher SHALL send the same claim once more after `retry_initial` seconds. A 409 `run-exists` to any claim, whose `run` has `claimed_by` its actor, `state` `claimed` and `started` `null`, SHALL be taken as its own claim, logged as `run.claimed` with `adopted` `true`.
 
 #### Scenario: The claim's answer is lost
 - **GIVEN** the dispatcher runs through a relay that forwards the first claim to the server and then closes the dispatcher's connection without passing on the answer, and passes every later request and answer, and `S` reports `done`

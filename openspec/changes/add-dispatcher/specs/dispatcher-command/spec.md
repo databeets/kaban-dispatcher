@@ -151,7 +151,7 @@ A dispatcher killed without a chance to stop leaves its open runs; the next star
 - **THEN** `r1` has `state` `"failed"` and a `note` that contains `restarted`, the card is in `broken`, and `S` has not been started again
 
 ### Requirement: A command left by a killed dispatcher is ended
-At its start-up sweep, for each open run of its own that it reports `failed` as restarted and whose run folder holds `process.json`: if a process with that `pgid` is alive and its start time equals `start_time`, the dispatcher SHALL end that process group as "Ending a command" (`harness-command`) states, with a `command.stopping` line with `reason` `restarted`, before it reports the run. A live process with another start time, or a run without the record, SHALL get no signal.
+At any sweep, before it reports `failed` an open run of its own that it does not hold (as restarted or lost), the dispatcher SHALL read its process record (`harness-command`) and end the recorded process group as "Ending a command" states, with a `command.stopping` line with `reason` `restarted` or `lost`, when a process with that `pgid` is alive with a start time equal to `start_time`. A live process with another start time, or a run without a record, SHALL get no signal.
 
 #### Scenario: The old command is ended at the next start
 - **GIVEN** `C` with `kill_grace = 1`, the dispatcher is running, `S` sleeps, card `<id>` was moved to `work` and its run `r1` is `running`, and the dispatcher is then killed with `SIGKILL`
@@ -160,9 +160,27 @@ At its start-up sweep, for each open run of its own that it reports `failed` as 
 - **AND** the `run.changed` event that ended `r1` came after `S` recorded `SIGTERM`, and the card has no run but `r1` until the owner moves it to `work` again
 
 #### Scenario: A reused process id is left alone
-- **GIVEN** the dispatcher is running, `S` sleeps, card `<id>` was moved to `work` and its run `r1` is `running`, the dispatcher is then killed with `SIGKILL` and its `S` ended by the checker, and the checker starts a sleeping process of its own in a process group of its own and writes that group's id into the `pgid` of `r1`'s `process.json`, keeping `start_time`, whatever second either process started in
+- **GIVEN** the dispatcher is running, `S` sleeps, card `<id>` was moved to `work` and its run `r1` is `running`, the dispatcher is then killed with `SIGKILL` and its `S` ended by the checker, and the checker starts a sleeping process of its own in a process group of its own and writes that group's id into the `pgid` of `r1`'s process record `F/state/processes/build-<id>-r1.json`, keeping `start_time`, whatever second either process started in
 - **WHEN** the dispatcher is started again and 5 seconds pass
 - **THEN** the checker's process has received no signal and is still running, and `r1` has `state` `"failed"` and a `note` that contains `restarted`
+
+#### Scenario: The old command is ended at a later sweep
+- **GIVEN** `C` with `kill_grace = 1`, the dispatcher is running, `S` sleeps, card `<id>` was moved to `work` and its run `r1` is `running`, and the dispatcher is then killed with `SIGKILL`
+- **WHEN** the dispatcher is started again through a relay that answers the first request to `GET /api/v1/boards/build/cards` itself with 503 and passes every later request, and `sweep_interval` plus 5 seconds pass
+- **THEN** `S` records `SIGTERM` and no process of `S`'s process group is left, `r1` has `state` `"failed"` with a `note` that contains `restarted` or `lost track`, and the `run.changed` event that ended `r1` came after `S` recorded `SIGTERM`
+
+#### Scenario: The old command is ended though its working folder was emptied
+- **GIVEN** `C` with `kill_grace = 1`, the dispatcher is running, and `S` deletes everything in its working directory (the run folder) and then sleeps; card `<id>` was moved to `work` and its run `r1` is `running`, and the dispatcher is then killed with `SIGKILL`
+- **WHEN** the dispatcher is started again and 5 seconds pass
+- **THEN** `S` records `SIGTERM`, no process of `S`'s process group is left, and `r1` has `state` `"failed"` with a `note` that contains `restarted`
+
+### Requirement: A group whose first process has exited
+When no process has the recorded `pgid` but a process group of that id still has members, the dispatcher SHALL end that group as "A command left by a killed dispatcher is ended" states, without comparing a start time: an id is not given to a new process while a group of that id exists.
+
+#### Scenario: A child left in the group while no dispatcher ran
+- **GIVEN** `C` with `kill_grace = 1`, the dispatcher is running, `S` starts a child process in its own process group that sleeps, records the child's process id, and exits 0 when it receives `SIGUSR1`; card `<id>` was moved to `work` and its run `r1` is `running`; the dispatcher is then killed with `SIGKILL`, and the checker then sends `S` `SIGUSR1` and waits until `S` has exited
+- **WHEN** the dispatcher is started again and 5 seconds pass
+- **THEN** the child process is not running, and `r1` has `state` `"failed"` with a `note` that contains `restarted`
 
 ### Requirement: Exit statuses
 The exit status SHALL be 0 after a stop in which every run held was reported, had ended, or had its report refused, after a clean `--check`, and for `--help` and `--version`; 1 after a stop with a run left unreported; 2 for a usage error; 3 for a configuration error, including a token of another actor, a file others may read, and a state directory in use; 4 when the server was not reached at start; 5 when the server refused the token; 6 when `--check` found a problem on the server's side.

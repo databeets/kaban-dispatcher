@@ -73,7 +73,7 @@ The log SHALL have `board.dropped`, `board.skipped` (`reason`: `not-dispatcher`,
 - **THEN** the log has a `run.claimed` line with `board` `"build"`, `card` `"<id>"`, `run` `"r1"`, `lane` `"work"`, `lane_revision` 2, `runner` `"stand-in"`, `skill` `"do-work"`, `reporter` `"agent:stand-in"` and `adopted` `false`
 
 ### Requirement: Command events
-The log SHALL have `command.started` (`pid`, `command`, `workdir`, `run_dir`), `command.start-failed` at `error`, `run.running`, `command.stopping` (`reason`: `timeout`, `run-ended`, `dispatcher-stopping` or `restarted`; `pid`), `command.killed` at `warn`, `command.group-ended` (`pid`), `output.truncated` (`limit`) and `command.ended` (`exit_status`, `signal`, `seconds`).
+The log SHALL have `command.started` (`pid`, `command`, `workdir`, `run_dir`), `command.start-failed` at `error`, `run.running`, `command.stopping` (`reason`: `timeout`, `run-ended`, `dispatcher-stopping`, `restarted` or `lost`; `pid`), `command.killed` and `command.record-failed` at `warn`, `command.group-ended` (`pid`), `output.truncated` (`limit`) and `command.ended` (`exit_status`, `signal`, `seconds`).
 
 #### Scenario: Command lines
 - **GIVEN** the dispatcher is running and `S` exits 3
