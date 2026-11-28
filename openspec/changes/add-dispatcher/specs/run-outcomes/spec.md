@@ -92,8 +92,8 @@ A move the server refuses for any other reason, any other 409 included (no trans
 - **THEN** 4 seconds after `S`'s exit the card is still in `work`, the log has a `move.refused` line for it with `status` 403, and the dispatcher is still running
 
 #### Scenario: No transition allows the move
-- **GIVEN** the dispatcher is running through a relay that records every request, and `S` waits until the owner has replaced the workflow of `build` with `W` whose `transitions` are only `[{"from": "work", "to": "asked", "by": ["owner", "dispatcher"]}]`, and then reports `done`
-- **WHEN** card `<id>` is moved to `work`, and the owner then replaces the workflow
+- **GIVEN** the dispatcher is running through a relay that records every request and answers each move request for a card of `build` itself, without passing it on, with 409 and a JSON body holding only `error` (as the server answers a move no transition allows; the server accepts no workflow whose outcomes name such a move, so only a replacement between the dispatcher's read of the workflow and its move can cause it), and `S` reports `done`
+- **WHEN** the owner moves card `<id>` to `work` directly on the server
 - **THEN** 4 seconds after `S`'s exit the card is still in `work`, the relay has seen exactly one move request for `<id>`, the log has exactly one `move.refused` line for it, with `level` `"warn"`, `outcome` `"done"`, `to` `"review"`, `status` 409 and `reason` `null`, no `move.skipped` line for it, and the dispatcher is still running
 
 ### Requirement: Failed when the command ends without an outcome
@@ -127,7 +127,7 @@ When a `failed` report of the dispatcher is refused because the run has already 
 
 #### Scenario: Owner and dispatcher end the same run
 - **GIVEN** `C` with `request_timeout = 5`, the dispatcher runs through a relay that holds each `report` request with `state` `failed` for 2 seconds before passing it on, and `S` exits 3
-- **WHEN** card `<id>` is moved to `work`, and as soon as `S` has exited the owner reports `failed` on the run directly to the server with the note `Stop.`
+- **WHEN** card `<id>` is moved to `work`, and as soon as the relay has received the dispatcher's `failed` report (which it holds) the owner reports `failed` on the run directly to the server with the note `Stop.`
 - **THEN** the run has `note` `"Stop."` and `ended_by` `"owner"`, the log has a `report.refused` line for the run with `status` 409 and `reason` `"run-ended"`, and within 5 seconds of `S`'s exit the card is in `broken`
 
 ### Requirement: A refused report is only logged
