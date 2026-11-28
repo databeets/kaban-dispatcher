@@ -1,0 +1,132 @@
+# Spec Delta
+
+## Purpose
+
+Turns the end of each run the dispatcher holds into the board's next step: it reports `failed`, with a note saying why, when the command ended without an outcome, and once a run has its outcome it makes the move the workflow's `outcomes` name, leaving the card where it is when they name none. The agent reports its own outcome; the dispatcher never judges the work. The server, board `build`, workflow `W`, `F`, `C`, `S`, the relay and "card `<id>` in `work`" are as defined in the `run-dispatch` spec.
+
+## ADDED Requirements
+
+### Requirement: The agent's outcome is taken as reported
+The dispatcher SHALL take a run's outcome from the run as the server holds it once the command has ended, and SHALL NOT change an outcome that was already reported.
+
+#### Scenario: Done stays done
+- **GIVEN** the dispatcher is running and `S` reports `done` with the note `All good.`
+- **WHEN** card `<id>` is moved to `work` and 3 seconds pass
+- **THEN** the run has `state` `"done"`, `ended_by` `"agent:stand-in"` and `note` `"All good."`, and the server emitted exactly three `run.changed` events for it: `claimed`, `running` and `done`
+
+### Requirement: Done is moved where the workflow says
+When a run the dispatcher holds has ended `done`, `needs-input` or `failed` by a report, and its command has ended, the dispatcher SHALL move the card, as its actor, to the lane the workflow's `outcomes` name for the run's lane and that outcome, within 3 seconds of the command's end.
+
+#### Scenario: Done goes to review
+- **GIVEN** the dispatcher is running and `S` reports `done`
+- **WHEN** card `<id>` is moved to `work`
+- **THEN** within 3 seconds of `S`'s exit the card is in `review`, and the `card.moved` event for it has `from` `"work"`, `lane` `"review"` and `actor` `"dispatcher"`
+- **AND** the log has a `card.moved` line with `outcome` `"done"`, `from` `"work"` and `to` `"review"`
+
+#### Scenario: Needs input goes to asked
+- **GIVEN** the dispatcher is running and `S` adds a question comment to its card and reports `needs-input` naming it
+- **WHEN** card `<id>` is moved to `work`
+- **THEN** within 3 seconds of `S`'s exit the card is in `asked`
+
+#### Scenario: Failed by the agent goes to broken
+- **GIVEN** the dispatcher is running and `S` reports `failed`
+- **WHEN** card `<id>` is moved to `work`
+- **THEN** within 3 seconds of `S`'s exit the card is in `broken`
+
+### Requirement: The move waits for the command
+The dispatcher SHALL make the outcome move only after the run's command has ended.
+
+#### Scenario: Reported, then still running
+- **GIVEN** `C` with `exit_grace = 3`, the dispatcher is running, and `S` reports `done`, then waits 2 seconds and exits 0
+- **WHEN** card `<id>` is moved to `work`
+- **THEN** the card is still in `work` 1 second after the report, and is in `review` within 3 seconds of `S`'s exit
+
+### Requirement: No move named
+When the workflow names no lane for the run's lane and outcome, the dispatcher SHALL leave the card where it is and log one `move.skipped` line with `reason` `no-target`.
+
+#### Scenario: Failed with no failed lane
+- **GIVEN** board `build` was created with `W` in which `outcomes.work` has no `failed` key, the dispatcher is running, and `S` reports `failed`
+- **WHEN** card `<id>` is moved to `work` and 4 seconds pass
+- **THEN** the card is still in `work` at `revision` 2, and the log has a `move.skipped` line for it with `outcome` `"failed"` and `reason` `"no-target"`
+
+### Requirement: The move uses the workflow as it is
+The dispatcher SHALL read the board's workflow and the card when it makes an outcome move, and SHALL use the `outcomes` and the card's `revision` read then.
+
+#### Scenario: Outcomes changed during the run
+- **GIVEN** the dispatcher is running, and `S` waits until the owner has replaced the workflow of `build` with `W` in which `outcomes.work.done` is `"asked"`, and then reports `done`
+- **WHEN** card `<id>` is moved to `work`, and the owner then replaces the workflow
+- **THEN** within 3 seconds of `S`'s exit the card is in `asked`
+
+### Requirement: A card edited before the move
+When the move is refused because the card's revision changed, and the card is still at the run's lane and `lane_revision`, the dispatcher SHALL read the card again and retry, up to 3 attempts in all.
+
+#### Scenario: The agent edits the card after reporting
+- **GIVEN** the dispatcher is running, and `S` reports `done`, then edits its card's title through the API, and exits 0
+- **WHEN** card `<id>` is moved to `work`
+- **THEN** within 3 seconds of `S`'s exit the card is in `review` with the new title
+
+### Requirement: A card that left the lane
+When the run ended with `end_reason` `card-moved`, or the card is no longer at the run's lane and `lane_revision` when the move would be made, the dispatcher SHALL NOT move it, and SHALL log one `move.skipped` line with `reason` `card-moved` or `card-elsewhere`.
+
+#### Scenario: Pulled back by the owner
+- **GIVEN** the dispatcher is running and `S` sleeps, and card `<id>` was moved to `work` and its run is `running`
+- **WHEN** the owner moves the card to `todo`, and 5 seconds pass
+- **THEN** the card is in `todo`, the run has `state` `"failed"` and `end_reason` `"card-moved"`, and the log has a `move.skipped` line with `reason` `"card-moved"`
+
+### Requirement: A refused move is only logged
+A move the server refuses for any other reason SHALL be logged as one `move.refused` line with the answer's status, and the dispatcher SHALL NOT try it again and SHALL keep running.
+
+#### Scenario: The actor lost its kind during the run
+- **GIVEN** the dispatcher is running, and `S` waits until the owner has replaced the workflow of `build` with `W` in which `actors.dispatcher` is `["dispatcher-2"]`, and then reports `done`
+- **WHEN** card `<id>` is moved to `work`, and the owner then replaces the workflow
+- **THEN** 4 seconds after `S`'s exit the card is still in `work`, the log has a `move.refused` line for it with `status` 403, and the dispatcher is still running
+
+### Requirement: Failed when the command ends without an outcome
+When the command of a run it holds has ended and the run is still open, the dispatcher SHALL report it `failed`, as its actor, with a note, and then make the `failed` move.
+
+#### Scenario: Non-zero exit without a report
+- **GIVEN** the dispatcher is running and `S` exits 3
+- **WHEN** card `<id>` is moved to `work`
+- **THEN** within 3 seconds of `S`'s exit the run has `state` `"failed"`, `ended_by` `"dispatcher"` and `cost_usd` `null`, and the card is in `broken`
+
+#### Scenario: Zero exit without a report
+- **GIVEN** the dispatcher is running and `S` exits 0
+- **WHEN** card `<id>` is moved to `work`
+- **THEN** within 3 seconds of `S`'s exit the run has `state` `"failed"` and a `note` that contains `exit status 0`
+
+### Requirement: Notes say why
+Every note the dispatcher writes SHALL start with `kaban-dispatcher: ` and contain: `exit status <n>` for an exit without an outcome, `signal <NAME>` for a command killed by a signal, `time limit` for a command past `timeout`, `could not be started`, `stopped` when the dispatcher stopped, `restarted`, or `lost track` for a run it no longer holds.
+
+#### Scenario: Note for an exit status
+- **GIVEN** the dispatcher is running and `S` exits 3
+- **WHEN** card `<id>` is moved to `work` and 3 seconds pass
+- **THEN** the run's `note` starts with `kaban-dispatcher: ` and contains `exit status 3`
+
+#### Scenario: Note for a signal
+- **GIVEN** the dispatcher is running and `S` sends itself `SIGKILL`
+- **WHEN** card `<id>` is moved to `work` and 3 seconds pass
+- **THEN** the run's `note` starts with `kaban-dispatcher: ` and contains `signal SIGKILL`
+
+### Requirement: An outcome that arrives meanwhile
+When a `failed` report of the dispatcher is refused because the run has already ended, the dispatcher SHALL read the run and handle the outcome it holds.
+
+#### Scenario: Owner and dispatcher end the same run
+- **GIVEN** the dispatcher runs through a relay that holds each `report` request with `state` `failed` for 2 seconds before passing it on, and `S` exits 3
+- **WHEN** card `<id>` is moved to `work`, and as soon as `S` has exited the owner reports `failed` on the run directly to the server with the note `Stop.`
+- **THEN** the run has `note` `"Stop."` and `ended_by` `"owner"`, the log has a `report.refused` line for the run with `status` 409 and `reason` `"run-ended"`, and within 5 seconds of `S`'s exit the card is in `broken`
+
+### Requirement: Outcomes nobody moved are caught up
+At every sweep, for a card in a served lane whose newest run is at the card's `lane_revision`, was claimed by the dispatcher's actor, has ended by a report and is not held, the dispatcher SHALL make that outcome's move once in its life.
+
+#### Scenario: Done reported while no dispatcher ran
+- **GIVEN** card `<id>` is in `work` with run `r1`, claimed through the API by `dispatcher` with `"reporter": "agent:stand-in"` and reported `done` by `agent:stand-in`
+- **WHEN** the dispatcher is started and 5 seconds pass
+- **THEN** the card is in `review`, moved by `dispatcher`, and `S` has not been started
+
+### Requirement: The dispatcher reports no cost
+The dispatcher's own `failed` reports SHALL carry no `cost_usd` and no `question`.
+
+#### Scenario: No cost on a timeout
+- **GIVEN** `C` with `timeout = 1` in `stand-in`, the dispatcher is running, and `S` sleeps
+- **WHEN** card `<id>` is moved to `work` and 5 seconds pass
+- **THEN** the run has `state` `"failed"`, `cost_usd` `null` and `question` `null`

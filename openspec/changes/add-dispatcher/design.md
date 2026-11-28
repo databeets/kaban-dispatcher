@@ -1,0 +1,391 @@
+# Design
+
+## Context
+
+See `proposal.md` for why and what, and the seven specs for behaviour. This is a new repository with no code. What shapes the approach:
+
+- **The Kaban server** is a separate project. The dispatcher consumes its specs as they will stand once `add-board-workflows`, `add-actor-identity`, `add-card-comments`, `add-runs` and `add-stream-ping` are archived. What it uses:
+  - `GET /api/v1/boards`, `GET .../boards/<b>/workflow` (lanes with `kind`, `skill`, `runner`; `actors`; `outcomes`), `GET .../cards` (with `lane_revision`, `depends_on`, `run`), `GET .../cards/<id>` (with `body`), `POST .../cards/<id>/move` (with `revision`);
+  - runs: `POST .../cards/<id>/runs` (claim), `GET .../runs`, `GET .../runs/<run>`, `POST .../runs/<run>/report`, `GET .../boards/<b>/open-runs`, and the 409 `reason` values;
+  - the stream `GET /api/v1/events/stream` with `card.moved`, `card.updated`, `workflow.replaced`, `run.changed` and `stream.ping`;
+  - tokens: `Authorization: Bearer` on writes, 401 before 404 in the order of checks, and the client's `KABAN_URL`, `KABAN_BOARD`, `KABAN_ACTOR` and `KABAN_TOKEN`.
+- **The command-line client** `kaban` is what an agent inside a harness uses (`kaban card show`, `kaban run report`). It refuses to run when both `KABAN_TOKEN` and `KABAN_TOKEN_FILE` are set, so the command's environment must be clean of inherited `KABAN_` settings.
+- **AGENTS.md:** the configuration, command line, environment given to a command, log format and exit statuses stay free of anything Python-specific; checks live in `kaban-checks` and are never shown to the builder.
+- **The stack** is Python 3.14 with `uv`, as for the Kaban server and client, with the same quality gates.
+
+## Goals / Non-Goals
+
+**Goals:**
+
+- At most one attempt per card and lane visit, guaranteed by the server's claim rule and never weakened by anything on the dispatcher's side.
+- No command left running, and no run of its own left open, after a stop; no run of its own left open after a restart.
+- A contract a rewrite in another language can keep: configuration file, command line, environment and run folder, log lines, exit statuses, notes.
+- Every wait bounded by a setting, so checks run in seconds.
+- An adapter boundary that a second harness adapter can use without touching dispatch logic.
+
+**Non-Goals:**
+
+- Any model, judge, scheduling policy beyond oldest first, retries, budgets, sandboxes, remote set-up, more adapters, parallel attempts in one lane, watchers for `waiting` lanes, a background service (proposal, Impact).
+- Owning a command across a dispatcher crash (decision 7).
+- Hot reload of the configuration.
+- Cleaning up run folders.
+
+## Decisions
+
+### 1. The contract
+
+These are the contract; a rewrite must keep them.
+
+**Command line:** `kaban-dispatcher [--config <file>] [--check]`, `--help`, `--version`. Default file `kaban-dispatcher.toml` in the working directory.
+
+**Exit statuses:**
+
+| Status | Meaning |
+| --- | --- |
+| 0 | clean stop (every run held was reported or had ended); clean `--check`; `--help`, `--version` |
+| 1 | stopped with at least one run left unreported, or an internal error (decision 12) |
+| 2 | usage error |
+| 3 | configuration error |
+| 4 | server not reached at start (or by `--check`) |
+| 5 | token refused (401), at start or later; it wins over 1 |
+| 6 | `--check` found a problem on the server's side |
+
+**Configuration file** (TOML 1.0; relative paths from the file's folder):
+
+```toml
+actor = "dispatcher"            # required
+boards = ["factory"]            # optional; left out: every board
+state_dir = "state"             # run folders; created with mode 0700
+skills_dir = "skills"           # must exist; skill <name> is <skills_dir>/<name>.md
+max_runs = 4                    # 1..64, runs in progress in all
+log_file = "dispatcher.log"     # optional; lines appended
+
+[server]
+url = "http://127.0.0.1:4100"   # http(s)://host[:port][/]
+token_file = "dispatcher.token" # optional; needed with identity on
+
+[timing]                        # seconds; integer or decimal
+sweep_interval = 30             # 0.1..86400
+stream_silence = 15             # 1..3600
+request_timeout = 10            # 0.1..300
+retry_initial = 1               # 0.05..60
+retry_max = 30                  # retry_initial..3600
+start_timeout = 30              # 0..3600
+kill_grace = 10                 # 0.1..600, below stop_timeout
+exit_grace = 30                 # 0..3600
+stop_timeout = 30               # 1..3600
+
+[profiles.planner]              # name = a lane's runner
+command = ["harness", "--card", "{card}", "--skill", "{skill_file}"]  # required
+reporter = "agent:planner"      # required, not the actor
+reporter_token_file = "planner.token"  # optional
+workdir = "work"                # optional; default: the run folder
+timeout = 3600                  # 0.1..604800
+max_parallel = 1                # 1..64
+output_limit = 1048576          # bytes, 1024..1073741824
+env = { HARNESS_MODE = "plan" } # optional; names not starting with KABAN_
+```
+
+Placeholders: `{board}`, `{card}`, `{run}`, `{lane}`, `{run_dir}`, `{skill_file}`, `{{`, `}}`.
+
+**Environment of a command:** the dispatcher's environment without `KABAN_*`, then `env`, then:
+
+| Variable | Value |
+| --- | --- |
+| `KABAN_URL` | `server.url` without a trailing `/` |
+| `KABAN_BOARD`, `KABAN_CARD`, `KABAN_RUN`, `KABAN_LANE`, `KABAN_LANE_REVISION` | the run's |
+| `KABAN_RUNNER` | the profile's name |
+| `KABAN_ACTOR` | the profile's `reporter` |
+| `KABAN_TOKEN` | the reporter's token; unset without `reporter_token_file` |
+| `KABAN_SKILL` | the lane's skill name; unset when none |
+| `KABAN_SKILL_FILE` | absolute path of `skill.md` in the run folder |
+| `KABAN_RUN_DIR` | absolute path of the run folder |
+| `KABAN_BUDGET_USD` | the card's `ai_budget_usd` as a decimal; unset when none |
+
+**Run folder:** `<state_dir>/runs/<board>/<card>/<run>-<claimed>/` (`<claimed>` as `20261128T100000Z`), mode 0700, holding `run.json`, `card.json`, `skill.md` and `output.log` (mode 0600). Standard input is empty; standard output and standard error go together to `output.log`, capped at `output_limit`, then `[kaban-dispatcher: output truncated at <limit> bytes]`.
+
+**Log:** JSON Lines on standard error, also appended to `log_file`. Common keys `at`, `level`, `event`, `board`, `card`, `run`, `message`; events and their extra keys:
+
+| Event | Level | Extra keys |
+| --- | --- | --- |
+| `dispatcher.started` | info | `version`, `actor`, `pid`, `settings` |
+| `dispatcher.stopping` | info, error for `internal-error` | `reason` (`signal`, `token-refused`, `internal-error`), `signal` |
+| `dispatcher.stopped` | info | `exit_status` |
+| `usage.error`, `config.invalid` | error | `config.invalid`: `key` |
+| `server.reachable` | info | |
+| `request.failed` | warn | `method`, `path`, `status`, `retry_in` |
+| `token.refused` | error | `method`, `path` |
+| `stream.connected` | info | |
+| `stream.lost` | warn | `reason` (`closed`, `error`, `silent`) |
+| `sweep.started` | info | `trigger` (`start`, `reconnect`, `interval`, `slot-free`, `workflow-replaced`, `done-lane`) |
+| `sweep.finished` | info | `claimed` |
+| `sweep.failed` | warn | |
+| `board.skipped` | warn | `reason` (`not-dispatcher`, `board-missing`) |
+| `card.skipped` | info | `lane`, `lane_revision`, `runner`, `skill`, `reason` (`has-run`, `blocked`, `no-slot`, `skill-missing`) |
+| `run.claimed` | info | `lane`, `lane_revision`, `runner`, `skill`, `reporter`, `adopted` |
+| `claim.refused` | info for 409, else warn | `lane`, `lane_revision`, `status`, `reason` |
+| `command.started` | info | `pid`, `command`, `workdir`, `run_dir` |
+| `command.start-failed` | error | |
+| `run.running` | info | |
+| `command.stopping` | info | `reason` (`timeout`, `run-ended`, `dispatcher-stopping`) |
+| `command.killed` | warn | |
+| `output.truncated` | info | `limit` |
+| `command.ended` | info | `exit_status`, `signal`, `seconds` |
+| `run.ended` | info | `state`, `end_reason`, `ended_by` |
+| `run.reported` | info | `state`, `reason` (`no-outcome`, `signal`, `timeout`, `start-failed`, `stopped`, `restarted`, `lost`) |
+| `report.refused` | info for `run-ended`, else warn | `status`, `reason` |
+| `run.unreported` | error | |
+| `card.moved` | info | `outcome`, `from`, `to` |
+| `move.skipped` | info | `outcome`, `reason` (`no-target`, `card-moved`, `card-elsewhere`) |
+| `move.refused` | warn | `outcome`, `to`, `status` |
+| `check.ok`, `check.problem` (error), `check.note` | | `subject`, `lane`, `profile`, `reason` |
+
+`message` is free text. Any `kaban_` plus 64 hexadecimal characters in a line is written `kaban_[hidden]`.
+
+**Notes** (all start with `kaban-dispatcher: `):
+
+| Cause | Note |
+| --- | --- |
+| exit without outcome | `kaban-dispatcher: the command ended with exit status <n> without reporting an outcome.` |
+| signal | `kaban-dispatcher: the command was ended by signal <NAME> without reporting an outcome.` |
+| time limit | `kaban-dispatcher: the command ran past its time limit of <t> seconds and was stopped.` |
+| start failed | `kaban-dispatcher: the command could not be started (<short reason>).` |
+| stop | `kaban-dispatcher: the dispatcher stopped while the command was running.` |
+| restart | `kaban-dispatcher: the dispatcher restarted; this run's command is no longer watched.` |
+| lost | `kaban-dispatcher: the dispatcher lost track of this run.` |
+
+The `<short reason>` is the operating system's error text, at most 200 code points, with the token filter applied.
+
+**Token check request:** `POST /api/v1/boards/probe0/cards/task-0000/runs` with `{"actor": <actor>, "lane_revision": 1}`. 401 fails; anything else passes. `task-0000` matches the card id pattern but no card ever has number 0, so no answer can be 201.
+
+A rewrite may change freely: `message` texts, the order of keys in a line, the module layout, how concurrency is done, and how output capping is done, as long as the stated bounds hold.
+
+**Alternatives considered:**
+
+- *logfmt (`key=value`) log lines.* Rejected: quoting rules differ between tools, and nested `settings` and `command` lists have no good form.
+- *Tokens in environment variables of the dispatcher.* Rejected by the orchestrator's decision 11: files only.
+- *A state file of claimed runs.* Rejected: the server's runs, filtered by `claimed_by`, already say which runs are the dispatcher's, and a local file could disagree with them after a crash.
+
+### 2. Structure of the program
+
+One `uv` project at the repository root, package `kaban_dispatcher` under `src/`:
+
+| Module | Job |
+| --- | --- |
+| `__main__.py`, `cli.py` | arguments, help, version, exit statuses, signal set-up, top-level error handler |
+| `config.py` | TOML load, strict validation with key paths, `Settings` frozen dataclasses, `settings_json` for the started line |
+| `tokens.py` | reading token files; `hide_tokens(text)` |
+| `log.py` | `Log`: one JSON line per call, to standard error and `log_file`, flushed per line, through `hide_tokens` |
+| `api.py` | `KabanApi`: one method per request; errors `Transient`, `Refused(status, body)`, `TokenRefused` |
+| `stream.py` | the event stream reader (decision 4) |
+| `model.py` | small parsed views of board, workflow, lane, card and run JSON: only the keys the dispatcher reads |
+| `dispatch.py` | `Dispatcher`: event handling, sweeps, candidate rules, slots, held runs, catch-up and lost runs |
+| `held_run.py` | the life of one held run (decision 6) |
+| `outcomes.py` | the outcome move (decision 8) |
+| `adapters/base.py` | `Adapter` and `Handle` protocols |
+| `adapters/command.py` | `CommandAdapter`: placeholders, environment, run folder, process start |
+| `process.py` | process group start, signals, output capture, exit info |
+| `rundir.py` | the run folder and its files |
+| `check.py` | `--check` |
+| `backoff.py` | the retry delays |
+
+`dispatch.py` imports no adapter module, only `adapters/base.py`; `cli.py` wires `CommandAdapter` in. The domain modules (`config.py`, `model.py`, `backoff.py`, `tokens.py`) import nothing from the others' I/O.
+
+**The adapter boundary:**
+
+```python
+class Adapter(Protocol):
+    def check(self, profile: Profile) -> list[ConfigError]: ...       # at start-up
+    async def start(self, ctx: RunContext) -> Handle: ...             # raises StartFailed
+
+class Handle(Protocol):
+    pid: int
+    async def wait(self) -> ExitInfo: ...                             # exit_status or signal, seconds
+    async def terminate(self) -> None: ...                            # polite signal to the whole group
+    async def kill(self) -> None: ...                                 # forced end of the whole group
+    def alive(self) -> bool: ...                                      # any process of the group left
+```
+
+`RunContext` carries the board, card, run, lane, profile, the skill text, the card JSON, the run JSON, the run folder, the server address and the reporter's token. A later adapter (a container, a remote machine) implements the same two protocols; the dispatcher's time limit, grace periods and outcome handling stay where they are. A later change adds an `adapter` key to profiles with the default `command`; no such key exists now, because unknown keys are refused.
+
+### 3. Concurrency
+
+One `asyncio` event loop in one process:
+
+- **HTTP requests** use the standard library's blocking client, each in a worker thread (`asyncio.to_thread`), with the socket time limit set to `request_timeout` and an overall `asyncio.wait_for` of `request_timeout` on the whole answer. A request that times out leaves its thread to finish on its own; its result is dropped.
+- **The stream** runs in one dedicated thread (decision 4) that puts parsed messages into an `asyncio.Queue` with `loop.call_soon_threadsafe`.
+- **Commands** are `asyncio` subprocesses; each held run is one `asyncio.Task`.
+- **Dispatch decisions** (sweeps, event handling, claims, slot counting) run on the loop only, so the sets in decision 5 need no locks. Sweeps are serialised: a sweep asked for while one runs is merged into one more sweep after it (with the union of their boards).
+
+Rejected: an `asyncio` HTTP client written by hand on `asyncio.open_connection` (gives clean cancellation, but means writing chunked decoding and TLS handling for the stream); a third-party async client (a dependency, decision 9); threads for everything (shared state needs locks, and process waiting is cleaner on the loop).
+
+### 4. The stream
+
+- One `GET /api/v1/events/stream` without filter and without `Authorization`.
+- The socket time limit of that connection is `stream_silence`. Any bytes (an event, a ping, a comment) reset it, so a read that times out means silence: `stream.lost` with `reason` `silent`. A clean end is `closed`; anything else is `error`.
+- The parser is a minimal server-sent events reader: `event:`, `data:` (joined with line feeds), `id:`, comment lines ignored, a blank line ends a message. Messages of type `stream.ping` and unknown types are dropped after resetting the silence clock; `card.moved`, `card.updated`, `workflow.replaced` and `run.changed` go to the dispatcher.
+- On loss, the thread ends; the loop waits the retry delay, starts a new thread, and on `stream.connected` asks for a sweep with `trigger` `reconnect` (the first connection asks for `start`).
+- There is no `Last-Event-ID` replay, because the server has none; the sweep covers the gap.
+
+### 5. At most one attempt per card and lane visit
+
+On the dispatcher's side, three in-memory sets, all keyed by `(board, card, lane_revision)` or `(board, card, run)`:
+
+- `attempted`: added before the claim request is sent, never removed. A key in it is never claimed again in this process, whatever the answer.
+- `claiming`: `(board, card)` while a claim request is in flight. A sweep's lost-run rule skips open runs of such cards, so a run whose claim answer has not arrived yet is not reported as lost.
+- `held`: runs this process holds, from the claim's 201 (or adoption) until its outcome is handled.
+
+And on the server's side, before every claim, the card's runs are read: a run at the card's current `lane_revision`, whatever its state, means `has-run`. The server's claim rule (`open-run`, `outcome-reported`, `lane-revision`) is the guarantee between processes; the read is what keeps a `failed` run from being retried, which the server would allow.
+
+**Which cards a sweep or an event considers.** For a served board (workflow read and the actor listed under `actors.dispatcher`), each card in a served lane, in card number order:
+
+1. If the card has an open run held here: nothing (the held run's task watches it).
+2. If the card has an open run of another claimer, or its newest run is at its `lane_revision` (one read of `.../runs` when `run` is `null`): `has-run`, unless it is the dispatcher's own ended run not yet caught up (decision 8).
+3. If any `depends_on` card's lane is not of kind `done`: `blocked`.
+4. If the lane's skill cannot be read: `skill-missing`.
+5. If no slot: `no-slot`.
+6. If stopping: nothing.
+7. Else claim.
+
+`card.skipped` lines are kept in a set `(board, card, lane_revision, reason)` so each is written once.
+
+**Lost runs.** At every sweep, for every board the server lists, `GET .../open-runs`; each run with `claimed_by` equal to the actor, not in `held` and whose card is not in `claiming`, is reported `failed` (`restarted` during the start-up sweep, `lost` later) and then goes through the outcome move like any other.
+
+### 6. The life of a held run
+
+One task per held run:
+
+1. **Prepare:** write the run folder (`run.json` from the claim's answer, `card.json` from the card read for the claim, `skill.md` from the skill read for the claim).
+2. **Start** through the adapter. `StartFailed`: report `failed` (`start-failed`), go to 6.
+3. **Mark running:** report `running`, retried on passing trouble in the background; a 409 `run-ended` sets the run-ended flag.
+4. **Watch** for the first of: the command's exit; the time limit (`timeout` from the start); the run-ended flag (set by a `run.changed` event for this run with an ended state, by a sweep that sees the card's `run` no longer this one, or by step 3); the stop flag.
+   - time limit: `command.stopping` `timeout`, then end the command (decision 7);
+   - run ended: wait up to `exit_grace` for the exit, then `command.stopping` `run-ended` and end the command;
+   - stop: `command.stopping` `dispatcher-stopping`, end the command.
+5. **Read the run** (retried on passing trouble). If it is still open, report `failed` with the note for the cause (exit status, signal, time limit, stop). A 409 `run-ended` means someone ended it meanwhile: read it again.
+6. **Outcome move** (decision 8), then remove from `held`, free the slot, and ask for a sweep with `trigger` `slot-free`.
+
+### 7. Processes
+
+- Started with `asyncio.create_subprocess_exec(*argv, cwd=..., env=..., stdin=DEVNULL, stdout=PIPE, stderr=STDOUT, start_new_session=True)`. A new session makes the command the leader of a new process group whose id is its pid. No shell is ever involved.
+- The program is looked up with the command's own `PATH` at start-up (configuration error when missing) and again by the operating system at each start (`StartFailed` when it has gone).
+- **Ending:** `os.killpg(pgid, SIGTERM)`; poll `os.killpg(pgid, 0)` every 50 ms for `kill_grace` seconds; if the group still exists, `os.killpg(pgid, SIGKILL)` and `command.killed`. The command's own exit is still awaited, so no zombie is left. Grandchildren that start their own session leave the group and are not reached; this is stated in the README.
+- **Output:** one reader task copies the pipe to `output.log` in chunks of 64 KiB, counting bytes; once at the limit it writes the truncation line once and keeps reading and dropping, so the command never blocks on a full pipe. The reader ends at end of file, which comes when every process holding the pipe has exited.
+- **Exit info:** a negative return code is a signal, named with `signal.Signals(n).name`.
+- **A dispatcher crash** (killed with `SIGKILL`) leaves its commands running, since they are in their own sessions. The next start reports their runs `failed` (`restarted`), and a late report from such a command is then refused by the server (`run-ended`). Killing the old process groups at restart was rejected: process ids are reused, and the dispatcher cannot tell an old command from an unrelated process with the same id without platform-specific checks.
+
+### 8. Outcomes and moves
+
+For a run that has ended:
+
+1. `end_reason` `card-moved`: `move.skipped` `card-moved`.
+2. Read the workflow and the card. Target is `outcomes[run.lane][run.state]`. None: `move.skipped` `no-target`.
+3. If the card's `lane` or `lane_revision` differs from the run's: `move.skipped` `card-elsewhere`.
+4. `POST .../move` with `{"lane": target, "actor": actor, "revision": card.revision}`. 200: `card.moved`. 409 with a `card` key (stale revision): re-read and go to 3, up to 3 attempts in all. Any other refusal: `move.refused`. Passing trouble: retried with the delays.
+
+**Catch-up:** a sweep that finds, in a served lane, a card whose newest run is at its `lane_revision`, claimed by the actor, ended with `end_reason` `reported`, not held and not yet in the `caught_up` set, adds it there and runs steps 2 to 4. A run reported `failed` by the lost-run rule goes the same way at once.
+
+### 9. Dependencies
+
+No runtime dependency beyond the standard library:
+
+- TOML: `tomllib`. Rejected: a third-party TOML library (needed only for writing TOML, which the dispatcher never does).
+- HTTP and TLS: `urllib.request` and `http.client` in worker threads. Rejected: `httpx` or `aiohttp` (a dependency for what a few dozen lines do; the Kaban client has none either).
+- Server-sent events: the reader of decision 4. Rejected: an SSE client library (the format is a few lines of parsing).
+- Configuration validation: hand-written, so every error carries the key path. Rejected: a schema library (its messages and paths would become part of the contract).
+- Processes and signals: `asyncio` subprocesses, `os.killpg`. Rejected: `psutil` (would find children outside the group, but adds a compiled dependency; the group is enough for this change).
+
+Development only, as in the Kaban server and client: `ruff`, `mypy`, `pytest`, at the same pinned ranges, with `exclude-newer` set as there. No `pytest-asyncio`: tests that need the loop call `asyncio.run` themselves. Rejected: `pytest-asyncio` (one more plugin for a few tests).
+
+### 10. Retry delays
+
+`Backoff(initial, maximum)`: `initial`, then double, at most `maximum`; `reset()` after a success. One `Backoff` per thing retried (the stream; each held run's report or read; each outcome move), so one failing request never slows another. Retried: the stream, `running` and `failed` reports, the read of a run after its command ended, and an outcome move's reads and move. Not retried: claims (one attempt, then the adoption read of the `run-dispatch` spec), sweeps (the next trigger runs a new one), and every 4xx answer other than 401.
+
+A 401 on any request sets the stop flag with `reason` `token-refused` and the final status 5.
+
+### 11. Start, stop and check
+
+- **Start:** decisions in the order of the `dispatcher-command` spec. `state_dir` is created after the configuration is valid and before the started line.
+- **Stop:** `SIGTERM` and `SIGINT` handlers set the stop flag (`loop.add_signal_handler`). The stop deadline is `stop_timeout` from the first signal; held runs end their commands, report and move as in decision 6; a task still not done at the deadline is cancelled and logged `run.unreported`. A second signal calls `kill()` on every handle at once.
+- **`--check`:** the configuration, one `GET /api/v1/boards` (exit 4 on failure), the token request (exit 5 on 401), then for each served board its workflow: `board-missing` for a named board the server does not list, `not-dispatcher` for a board with a served lane where the actor is not listed, `skill-missing` for each served lane whose skill cannot be read, `profile-unused` for a profile no served lane names. It writes nothing on disk.
+
+### 12. Internal errors
+
+The top-level handler catches any unexpected exception in the loop, logs `dispatcher.stopping` with `reason` `internal-error` at `error`, runs the stop sequence, and exits 1. A crash that leaves commands running unreported is thereby limited to the process being killed from outside, which decision 7 covers.
+
+### 13. The builder's own tests
+
+Tests live in `tests/` and never use the external checks:
+
+- **Unit tests:** configuration validation (one test per key rule, key paths), placeholders, environment building, `hide_tokens`, `Backoff`, the SSE parser, the candidate rules of decision 5 on parsed JSON.
+- **A stand-in Kaban server** (`tests/fake_kaban.py`): a threaded HTTP server holding boards, workflows, cards and runs in memory, implementing the requests of the Context section with the claim refusals, 401 for a configured token, the stream with pings, and switches to drop, delay or fail chosen requests. It is the builder's own model of the API, not the server.
+- **Stand-in commands** (`tests/standins/`): small scripts that record their arguments, environment, working directory, process group and signals to a file, and then report, exit, sleep, ignore `SIGTERM`, spawn a child or flood output.
+- **Program tests:** `kaban-dispatcher` started as a subprocess against the stand-in server with short timings.
+- **An optional end-to-end test** starts a real Kaban server from a sibling checkout when the setting `KABAN_SERVER_CMD` names its start command, and is skipped otherwise.
+
+### 14. Quality gates
+
+From the repository root, all exiting 0:
+
+```
+uv run ruff format --check .
+uv run ruff check .
+uv run mypy
+uv run pytest
+```
+
+`pyproject.toml` sets `requires-python = ">=3.14,<3.15"`, the script `kaban-dispatcher = "kaban_dispatcher.__main__:main"`, ruff with `line-length = 88` and the rule sets `E F W I B UP SIM`, mypy `strict = true` over `src` and `tests`, and pytest's `testpaths = ["tests"]`, as in the Kaban client.
+
+### 15. Deliberately simple in this change
+
+The builder must not build these:
+
+- no retry of a failed run, no priorities, no scheduling beyond oldest first;
+- no budget enforcement (`KABAN_BUDGET_USD` is only passed on);
+- no cost reported by the dispatcher;
+- no configuration reload, no `SIGHUP` handling;
+- no persistence of its own beyond the run folders and the log;
+- no cleanup or rotation of run folders, output files or the log file;
+- no second adapter, no `adapter` key;
+- no comments or card edits by the dispatcher;
+- no handling of `waiting` lanes;
+- no service files (launch agent, systemd unit).
+
+### 16. Example profile for a real harness (untested)
+
+The README shows one profile for a coding agent run headless, marked untested and not exercised by any test:
+
+```toml
+[profiles.planner]
+command = ["coding-agent", "--headless", "--prompt-file", "{skill_file}", "--add-dir", "{run_dir}"]
+workdir = "../checkouts/project"
+timeout = 5400
+reporter = "agent:planner"
+reporter_token_file = "planner.token"
+env = { AGENT_MODEL = "a-model-name" }
+```
+
+with a skill file that tells the agent to read the card with `kaban card show "$KABAN_CARD" --json`, write results as comments, and finish with `kaban run report "$KABAN_CARD" "$KABAN_RUN" done --note ...`. The program and option names are placeholders for whichever harness the owner sets up.
+
+## Risks / Trade-offs
+
+1. [Two dispatchers sharing one actor name would report each other's runs `failed` as lost] → each dispatcher needs its own actor (proposal, assumption 34), stated in the README and the configuration's comment. A run carries only `claimed_by`, so nothing on the server can tell them apart.
+2. [A dispatcher killed from outside leaves its commands running] → its runs are reported `failed` at the next start and the server refuses later reports on them; the owner may still have to end an orphaned process by hand. Decision 7 says why it does not kill by pid.
+3. [Grandchildren that start their own session escape `killpg`] → stated in the README; a container adapter later can contain them.
+4. [The token check uses a request no server can accept] → it relies on the Kaban rule that the token is judged before the board and card (request-safety, "Order of checks"). If that order changes, the check would pass a bad token, and the first claim's 401 would still stop the dispatcher with status 5.
+5. [Blocked is computed here as well as on the server] → the server's `blocked` refusal still guards; a disagreement only costs one refused claim and a `claim.refused` line.
+6. [One read of `.../runs` per waiting card per sweep] → cost grows with the number of cards waiting in served lanes, not with the board; with a 30 s interval that is small. A card list key for the newest run would remove it (reported to the orchestrator).
+7. [Stale threads after a request time-out] → each holds one socket until the server answers or the socket time limit ends it; bounded by `request_timeout`.
+8. [The output file may hold a token the command printed] → it stays in a folder only the user can read and is never copied anywhere (assumption 38).
+9. [Without `stream.ping` on the server] (if that change were not built) → a quiet stream is taken as dead every `stream_silence` seconds and reconnected, followed by a sweep: noisy but correct.
+10. [A configuration with many boards and `boards` left out] → each sweep reads every board's workflow, card list and open runs; acceptable for one owner's boards.
+
+## Migration Plan
+
+- **Nothing to migrate:** a new program. Existing boards are untouched until the owner sets them up.
+- **To use it on a board:**
+  1. Replace the board's workflow so the `agent` lanes name a `skill` and a `runner`, `actors.dispatcher` lists the dispatcher's actor, and `outcomes` name the lanes for `done`, `needs-input` and `failed`.
+  2. With identity on, create a token for the dispatcher's actor and one per reporter actor (`kaban-server token add ...`), and save each in a file named in the configuration.
+  3. Write the configuration and the skill files, run `kaban-dispatcher --check`, then run it in a terminal.
+- **To stop using it:** stop it with `SIGTERM` or Ctrl-C. Its runs end `failed` with the "stopped" note and the cards go where `outcomes.failed` names.
+- **Rollback:** nothing on the server depends on the dispatcher; removing it leaves at most runs reported `failed`.

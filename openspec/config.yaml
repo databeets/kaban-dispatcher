@@ -1,0 +1,49 @@
+schema: spec-driven
+
+context: |
+  Kaban dispatcher is an optional, separate program beside the Kaban server, a kanban board
+  that is the system of record for a personal "AI factory". Each board has a workflow whose
+  lanes have kinds (queue, agent, gate, waiting, done); an agent lane may name a skill and a
+  runner profile, which the server stores and does not interpret.
+  The dispatcher is a client of the server's HTTP API and event stream only. When a card enters
+  an agent lane whose runner is a profile it serves, it claims a run, starts the configured
+  harness command, and on the reported outcome makes the move the workflow names. It has no
+  model inside. Kaban stays passive and holds no agent credentials.
+  The server is a separate project; consume only its specs, never change it from here.
+  The implementation is Python managed with uv, for now, and may be rewritten in another language later.
+  Requirements and scenarios stay language-neutral: no language, framework or library names.
+  Scenarios must be observable from outside the program (the server's API, stream and files,
+  the dispatcher's log, standard error and exit status, the files it writes, and what a started
+  command receives), because a separate verifier writes the checks.
+  Nothing personal or employer-related, and no absolute local paths: the repo may become public.
+
+# Project context (optional)
+# Add only constraints that should guide OpenSpec artifacts and workflows.
+# Include constraints an agent cannot infer by reading the code.
+# Keep general project documentation and discoverable codebase facts out.
+# Example:
+#   context: |
+#     Designs and tasks must cover Windows, macOS, and Linux
+#     Write all artifacts in Spanish
+
+# Per-artifact rules (optional)
+# Add custom rules for specific artifacts.
+# Example:
+#   rules:
+#     proposal:
+#       - Keep proposals under 500 words
+#       - Always state what is out of scope
+#     tasks:
+#       - Break tasks into chunks of max 2 hours
+
+# Per-operation guidance (optional)
+# Add advisory guidance for how apply and archive work should be conducted.
+# This is separate from artifact rules above.
+# Example:
+#   operations:
+#     apply:
+#       guidance:
+#         - Keep test summaries concise
+#     archive:
+#       guidance:
+#         - Summarize the archive outcome before finishing

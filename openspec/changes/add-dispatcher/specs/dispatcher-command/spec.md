@@ -1,0 +1,168 @@
+# Spec Delta
+
+## Purpose
+
+Defines how `kaban-dispatcher` is run: its options, help and version, the `--check` mode, the steps of a start, how a stop signal ends it, and what each exit status means. The server, board `build`, workflow `W`, `F`, `C`, `S`, the relay, the log and "card `<id>` in `work`" are as defined in the `run-dispatch` spec, and "a stand-in server" as in the `dispatcher-config` spec. "Signalled" means the checker sends the dispatcher's process `SIGTERM`.
+
+## ADDED Requirements
+
+### Requirement: Command line
+The program SHALL be run as `kaban-dispatcher [--config <file>] [--check]`, or with `--help` or `--version` alone. A value SHALL follow `--config` after a space or `=`. Any other argument, a repeated option, or `--config` without a value SHALL be a usage error: exit status 2, one `usage.error` line on standard error, nothing on standard output, and no request sent.
+
+#### Scenario: Unknown option
+- **GIVEN** `C` pointed at a stand-in server on `Q`
+- **WHEN** the checker runs `kaban-dispatcher --config C --once`
+- **THEN** the exit status is 2, standard output is empty, standard error is one JSON line with `event` `"usage.error"`, and the stand-in server has received no request
+
+#### Scenario: A stray argument
+- **WHEN** the checker runs `kaban-dispatcher C`
+- **THEN** the exit status is 2 and standard output is empty
+
+#### Scenario: Value after an equals sign
+- **WHEN** the checker runs `kaban-dispatcher --config=C`, with `F` as its working directory, and card `<id>` is moved to `work`
+- **THEN** within 3 seconds the card has a run claimed by `dispatcher`
+
+### Requirement: Help and version
+`--help` SHALL print, on standard output, a usage text that names `--config`, `--check` and `--version` and the default configuration file name, and exit 0. `--version` SHALL print one line `kaban-dispatcher <version>` and exit 0. Neither SHALL read the configuration or send a request.
+
+#### Scenario: Help
+- **WHEN** the checker runs `kaban-dispatcher --help` in an empty folder
+- **THEN** the exit status is 0, standard output contains `--config`, `--check`, `--version` and `kaban-dispatcher.toml`, and standard error is empty
+
+#### Scenario: Version
+- **WHEN** the checker runs `kaban-dispatcher --version`
+- **THEN** the exit status is 0 and standard output is one line matching `^kaban-dispatcher [0-9]+\.[0-9]+\.[0-9]+$`
+
+### Requirement: Order of the start
+A start SHALL go in this order: the configuration (exit 3 on an error), one `dispatcher.started` line, reaching the server (exit 4), the token check (exit 5), connecting the event stream, and then the start-up sweep. Nothing SHALL be claimed before the token check has passed.
+
+#### Scenario: Started line first
+- **GIVEN** the server is running
+- **WHEN** the dispatcher is started
+- **THEN** the first line of the log has `event` `"dispatcher.started"`, `actor` `"dispatcher"`, a `pid` equal to the dispatcher's process id, a `version`, and `settings`
+- **AND** a `stream.connected` line comes before the first `sweep.started` line, whose `trigger` is `"start"`
+
+### Requirement: Reaching the server at start
+At start the dispatcher SHALL send `GET /api/v1/boards` until it gets 200 with a `boards` list, waiting the retry delays of the `server-connection` spec between attempts, for at most `start_timeout` seconds (one attempt when it is 0); then it SHALL exit with status 4 and a `request.failed` line for each attempt.
+
+#### Scenario: Nothing listens
+- **GIVEN** `C` with `start_timeout = 1`, and nothing listens on `P`
+- **WHEN** the dispatcher is started
+- **THEN** it exits with status 4 within 1 plus `request_timeout` plus 2 seconds, and the log has at least one `request.failed` line and a `dispatcher.stopped` line with `exit_status` 4
+
+#### Scenario: The server comes up a little later
+- **GIVEN** `C` with `start_timeout = 10`, card `<id>` is in `work` on a server whose data directory is ready, and the server is not running
+- **WHEN** the dispatcher is started, and the server is started 2 seconds later
+- **THEN** the dispatcher keeps running, and within 5 seconds of the server's start the card has a run claimed by `dispatcher`
+
+#### Scenario: Not a Kaban server
+- **GIVEN** `C` with `start_timeout = 1`, pointed at a stand-in server that answers every request with 200 and an HTML page
+- **WHEN** the dispatcher is started
+- **THEN** it exits with status 4
+
+### Requirement: The token check
+After reaching the server, the dispatcher SHALL send `POST /api/v1/boards/probe0/cards/task-0000/runs` with `{"actor": <actor>, "lane_revision": 1}`, with its token when it has one. An answer of 401 SHALL end the start with a `token.refused` line and exit status 5; any other answer SHALL pass.
+
+#### Scenario: A token the server does not know
+- **GIVEN** the server runs with identity on, `F/d.token` holds a token of the right form that is in no tokens file, named by `server.token_file`, and card `<id>` is in `work`
+- **WHEN** the dispatcher is started
+- **THEN** it exits with status 5 within 3 seconds, the card has no runs, and standard error does not contain the token
+
+#### Scenario: No token while identity is on
+- **GIVEN** the server runs with identity on and `C` names no `server.token_file`
+- **WHEN** the dispatcher is started
+- **THEN** it exits with status 5, and the `token.refused` line's `message` contains `server.token_file`
+
+#### Scenario: Identity off passes
+- **GIVEN** the server runs with identity off
+- **WHEN** the dispatcher is started and 3 seconds pass
+- **THEN** it is still running and the server has no board `probe0`
+
+### Requirement: Stopping on a signal
+On `SIGTERM` or `SIGINT` the dispatcher SHALL log `dispatcher.stopping`, claim nothing more, end every command it runs ("Ending a command" in `harness-command`), report each run it holds that is still open `failed` with a note that contains `stopped`, make the `failed` moves, and exit.
+
+#### Scenario: Stop with nothing running
+- **GIVEN** the dispatcher is running and holds no run
+- **WHEN** it is signalled
+- **THEN** it exits with status 0 within 2 seconds, and the last log line has `event` `"dispatcher.stopped"` and `exit_status` 0
+
+#### Scenario: Stop with a command running
+- **GIVEN** the dispatcher is running, `S` sleeps, and card `<id>` was moved to `work` and its run is `running`
+- **WHEN** the dispatcher is signalled
+- **THEN** `S` receives `SIGTERM` within 1 second, the dispatcher exits with status 0 within `stop_timeout` seconds, no process of `S`'s process group is left, the run has `state` `"failed"` and a `note` that contains `stopped`, and the card is in `broken`
+
+#### Scenario: Interrupt from the keyboard
+- **GIVEN** the dispatcher is running, `S` sleeps, and card `<id>` was moved to `work` and its run is `running`
+- **WHEN** the checker sends the dispatcher `SIGINT`
+- **THEN** the dispatcher exits with status 0 within `stop_timeout` seconds and the run has `state` `"failed"`
+
+#### Scenario: Nothing new is claimed while stopping
+- **GIVEN** `C` with `kill_grace = 4` and `max_parallel = 2` in `stand-in`, the dispatcher is running, `S` ignores `SIGTERM` and sleeps, and card `<id>` was moved to `work` and its run is `running`
+- **WHEN** the dispatcher is signalled, and 1 second later card `<id2>` is moved to `work`
+- **THEN** `<id2>` has no runs after the dispatcher has exited, and `S` was started exactly once
+
+### Requirement: The stop has a deadline
+The dispatcher SHALL exit within `stop_timeout` seconds of the first stop signal. A second stop signal SHALL send `SIGKILL` at once to every command's process group. Runs it could not report by the deadline SHALL each get one `run.unreported` line, and the exit status SHALL then be 1.
+
+#### Scenario: Server gone at the stop
+- **GIVEN** `C` with `stop_timeout = 3`, the dispatcher is running, `S` sleeps, card `<id>` was moved to `work` and its run is `running`, and the server is then stopped
+- **WHEN** the dispatcher is signalled
+- **THEN** `S` is ended, the dispatcher exits with status 1 within 5 seconds, and the log has a `run.unreported` line for the run
+
+#### Scenario: A second signal kills at once
+- **GIVEN** `C` with `kill_grace = 20` and `stop_timeout = 30`, the dispatcher is running, `S` ignores `SIGTERM` and sleeps, and its run is `running`
+- **WHEN** the dispatcher is signalled, and signalled again 1 second later
+- **THEN** `S` is killed within 1 second of the second signal, and the run has `state` `"failed"`
+
+### Requirement: Restart after a crash
+A dispatcher killed without a chance to stop leaves its open runs; the next start of a dispatcher with the same actor SHALL report them `failed` as the `run-dispatch` spec states ("Its own runs that it does not hold"), so that no run of it stays open.
+
+#### Scenario: Killed and started again
+- **GIVEN** the dispatcher is running, `S` sleeps, card `<id>` was moved to `work` and its run `r1` is `running`, and the dispatcher is then killed with `SIGKILL` and its `S` ended by the checker
+- **WHEN** the dispatcher is started again and 5 seconds pass
+- **THEN** `r1` has `state` `"failed"` and a `note` that contains `restarted`, the card is in `broken`, and `S` has not been started again
+
+### Requirement: Exit statuses
+The exit status SHALL be 0 after a stop in which every run held was reported or had ended, after a clean `--check`, and for `--help` and `--version`; 1 after a stop with a run left unreported; 2 for a usage error; 3 for a configuration error; 4 when the server was not reached at start; 5 when the server refused the token; 6 when `--check` found a problem on the server's side.
+
+#### Scenario: Statuses are distinct
+- **WHEN** the checker runs `kaban-dispatcher --nonsense`, then the dispatcher with `C` lacking `actor`, then the dispatcher with `start_timeout = 0` while nothing listens on `P`
+- **THEN** the exit statuses are 2, 3 and 4
+
+### Requirement: Check mode
+With `--check`, the dispatcher SHALL validate the configuration, reach the server once, make the token check, read every served board and its workflow, log one `check.ok`, `check.problem` or `check.note` line per finding, and exit. It SHALL claim, report and move nothing, start no command and create no folder.
+
+#### Scenario: A clean check
+- **GIVEN** the server is running with board `build`, and card `<id>` is in `work`
+- **WHEN** the checker runs `kaban-dispatcher --config C --check`
+- **THEN** the exit status is 0 within 5 seconds, the card has no runs, `S` has not been started, the folder `F/state` does not exist, and the log has a `check.ok` line for board `build`
+
+#### Scenario: A served lane whose skill is missing
+- **GIVEN** the server is running with board `build`, and `F/skills/do-work.md` does not exist
+- **WHEN** the checker runs `kaban-dispatcher --config C --check`
+- **THEN** the exit status is 6 and the log has a `check.problem` line with `board` `"build"`, `lane` `"work"` and `reason` `"skill-missing"`
+
+#### Scenario: A named board that does not exist
+- **GIVEN** the server is running and `C` has `boards = ["build", "nosuch"]`
+- **WHEN** the checker runs `kaban-dispatcher --config C --check`
+- **THEN** the exit status is 6 and the log has a `check.problem` line with `board` `"nosuch"` and `reason` `"board-missing"`
+
+#### Scenario: The actor is not a dispatcher where a lane is served
+- **GIVEN** the server is running with board `build`, and `C` has `actor = "dispatcher-3"`
+- **WHEN** the checker runs `kaban-dispatcher --config C --check`
+- **THEN** the exit status is 6 and the log has a `check.problem` line with `board` `"build"` and `reason` `"not-dispatcher"`
+
+#### Scenario: A profile no lane uses is only noted
+- **GIVEN** the server is running with board `build`, and `C` has a second profile `unused` like `stand-in`
+- **WHEN** the checker runs `kaban-dispatcher --config C --check`
+- **THEN** the exit status is 0 and the log has a `check.note` line with `profile` `"unused"` and `reason` `"profile-unused"`
+
+#### Scenario: Check with the server down
+- **GIVEN** nothing listens on `P`
+- **WHEN** the checker runs `kaban-dispatcher --config C --check`
+- **THEN** the exit status is 4 within `request_timeout` plus 2 seconds
+
+#### Scenario: Check with a refused token
+- **GIVEN** the server runs with identity on and `C` names no `server.token_file`
+- **WHEN** the checker runs `kaban-dispatcher --config C --check`
+- **THEN** the exit status is 5
