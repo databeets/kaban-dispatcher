@@ -86,7 +86,7 @@ In check mode the log SHALL have `check.ok` (`subject`), `check.problem` (`subje
 - **THEN** every line other than `dispatcher.started` and `dispatcher.stopped` has an `event` that starts with `check.` or is `server.reachable`, and the `check.ok` line for board `build` has `subject` `"board"`
 
 ### Requirement: Once per decision
-A `card.skipped` line SHALL be written at most once per board, card, lane revision and reason in one life of the program, and a `board.skipped` line at most once per board, reason and version of its workflow.
+A `card.skipped` or `claim.refused` line SHALL be written at most once per board, card, lane revision and reason in one life of the program, and a `board.skipped` line at most once per board, reason and version of its workflow.
 
 #### Scenario: Sweeps do not repeat a skip
 - **GIVEN** card `<id>` in `work` has a run at its lane revision that ended `failed`, claimed by `dispatcher-2`

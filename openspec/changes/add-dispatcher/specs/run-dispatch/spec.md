@@ -101,7 +101,7 @@ The dispatcher SHALL sweep every served board for cards that may be claimed: onc
 - **THEN** within 3 seconds of the replacement the card has a run `r1` with `lane` `"other"` claimed by `dispatcher`
 
 ### Requirement: Which cards are claimed
-A card in a served lane SHALL be claimed only when it has no open run, has no run at its current `lane_revision` whatever that run's state, is not blocked, its lane's skill can be found ("Skills"), a slot is free ("Runs in progress"), and the dispatcher is not stopping.
+A card in a served lane SHALL be claimed only when its `run`, as the card list shows it, is `null` (it has no run for its current visit to the lane), it is not blocked, its lane's skill can be found ("Skills"), a slot is free ("Runs in progress"), and the dispatcher is not stopping. Candidates SHALL be found from the boards' card lists alone.
 
 #### Scenario: A card with an open run of another claimer
 - **GIVEN** card `<id>` is in `work` with run `r1` claimed through the API by `dispatcher-2`
@@ -109,7 +109,7 @@ A card in a served lane SHALL be claimed only when it has no open run, has no ru
 - **THEN** the card has exactly one run, `r1` is still `claimed` with `claimed_by` `"dispatcher-2"`, and `S` has not been started
 
 ### Requirement: One attempt per lane visit
-The dispatcher SHALL NOT claim a card that already has a run at its current `lane_revision`, whether that run is open, `done`, `needs-input` or `failed`, and SHALL log one `card.skipped` line with `reason` `has-run` for it. There SHALL be no automatic retry: a new attempt needs a new visit to the lane.
+The dispatcher SHALL NOT claim a card whose `run` is not `null`, whether that run is open, `done`, `needs-input` or `failed`, and SHALL log one `card.skipped` line with `reason` `has-run` for it unless it holds that run. It SHALL send at most one claim per board, card and `lane_revision`, apart from the retry of "A claim without an answer" and claims refused as `blocked`. A new attempt needs a new visit.
 
 #### Scenario: A failed run is not retried
 - **GIVEN** card `<id>` is in `work` with run `r1`, claimed through the API by `dispatcher-2` and reported `failed` by it
@@ -141,18 +141,18 @@ A card that depends on a card whose lane is not of kind `done` SHALL NOT be clai
 - **THEN** within 3 seconds of the edit `<id>` has a run `r1`
 
 ### Requirement: A refused claim is not an error
-A claim the server refuses SHALL be logged as one `claim.refused` line with the answer's status and, when given, its `reason`, SHALL start nothing, and the dispatcher SHALL keep running. It SHALL NOT claim that card again at the same `lane_revision`.
+A claim the server refuses SHALL be logged as one `claim.refused` line with the answer's status and, when given, its `reason`, SHALL start nothing, and the dispatcher SHALL keep running. It SHALL NOT claim that card again at the same `lane_revision`, except after `reason` `blocked`, when a later sweep MAY claim it again.
 
 #### Scenario: Two dispatchers, one start
 - **GIVEN** a second folder `F2` with a configuration like `C` but `actor = "dispatcher-2"`, the same profile `stand-in` and the same `S`, and both dispatchers are running
 - **WHEN** card `<id>` is moved to `work`, `S` reports `done`, and 5 seconds pass
 - **THEN** the card has exactly one run, `S` has been started exactly once, and the card is in `review`
-- **AND** exactly one of the two logs has a `run.claimed` line for `<id>`, and the other has either a `claim.refused` line for `<id>` with `status` 409 and `reason` `"open-run"` or a `card.skipped` line for `<id>` with `reason` `"has-run"`
+- **AND** exactly one of the two logs has a `run.claimed` line for `<id>`, and the other has either a `claim.refused` line for `<id>` with `status` 409 and `reason` `"run-exists"` or a `card.skipped` line for `<id>` with `reason` `"has-run"`
 
-#### Scenario: Claim refused for the token's actor
-- **GIVEN** identity is on, `server.token_file` holds the token of `dispatcher-2` while `actor` is `dispatcher`, and the dispatcher is running
+#### Scenario: Claim refused for a dependency the dispatcher did not see
+- **GIVEN** the dispatcher runs through a relay that answers every `GET /api/v1/boards/build/cards` with the server's list in which every card's `depends_on` is `[]`, card `<a>` on `build` is in `todo`, and card `<id>` was created with `"depends_on": ["<a>"]`
 - **WHEN** card `<id>` is moved to `work` and 6 seconds pass
-- **THEN** the card has no runs, `S` has not been started, the dispatcher is still running, and the log has exactly one `claim.refused` line for `<id>`, with `status` 403
+- **THEN** the card has no runs, `S` has not been started, the dispatcher is still running, the relay has seen at most one claim for `<id>` per sweep, and the log has exactly one `claim.refused` line for `<id>`, with `status` 409 and `reason` `"blocked"`
 
 ### Requirement: Runs in progress
 A run SHALL count as in progress from its claim until its command has ended and its outcome move was made or skipped. At most `max_runs` runs in all, and at most `max_parallel` runs of one profile, SHALL be in progress at once. A card not claimed for want of a slot SHALL get one `card.skipped` line with `reason` `no-slot`.
@@ -202,7 +202,7 @@ A card not claimed because its skill is missing SHALL be claimed by a later swee
 - **THEN** within 3 seconds the card has a run `r1` with `skill` `null`, and `S` has been started
 
 ### Requirement: Its own runs that it does not hold
-At every sweep, the dispatcher SHALL report `failed` every open run on every board the server lists whose `claimed_by` is its actor and which it does not hold, with a note saying it restarted (at the start-up sweep) or lost track of the run (later). It SHALL NOT report, end or move another claimer's run.
+At every sweep, the dispatcher SHALL report `failed` every run that a card on any board the server lists shows as its `run`, open, with `claimed_by` its actor, and not held, with a note saying it restarted (at the start-up sweep) or lost track of the run (later). It SHALL NOT report, end or move another claimer's run.
 
 #### Scenario: Restart clears its own open run
 - **GIVEN** card `<id>` is in `work` with run `r1` claimed through the API by `dispatcher`, and card `<c>` is in `work` with run `r1` claimed through the API by `dispatcher-2`
@@ -216,9 +216,9 @@ At every sweep, the dispatcher SHALL report `failed` every open run on every boa
 - **THEN** that run has `state` `"failed"` and `ended_by` `"dispatcher"`
 
 ### Requirement: A claim without an answer
-When a claim gets no answer (no connection, no answer within `request_timeout`, or a 5xx), the dispatcher SHALL read the card's runs once, and SHALL take a newest run that is open, at the claimed `lane_revision` and claimed by its actor as its own claim, logged as `run.claimed` with `adopted` `true`.
+When a claim gets no answer (no connection, no answer within `request_timeout`, or a 5xx), the dispatcher SHALL send the same claim once more after `retry_initial` seconds. A 409 `run-exists` whose `run` has `claimed_by` its actor and `state` `claimed` SHALL be taken as its own claim, logged as `run.claimed` with `adopted` `true`.
 
 #### Scenario: The claim's answer is lost
-- **GIVEN** the dispatcher runs through a relay that forwards the first claim to the server and then closes the dispatcher's connection without passing on the answer, and `S` reports `done`
+- **GIVEN** the dispatcher runs through a relay that forwards the first claim to the server and then closes the dispatcher's connection without passing on the answer, and passes every later request and answer, and `S` reports `done`
 - **WHEN** card `<id>` is moved to `work` and 5 seconds pass
-- **THEN** the card has exactly one run, `r1`, with `state` `"done"`, `S` has been started exactly once, the card is in `review`, and the log has a `run.claimed` line for `<id>` with `adopted` `true`
+- **THEN** the relay has seen exactly two claim requests for `<id>`, the card has exactly one run, `r1`, with `state` `"done"`, `S` has been started exactly once, the card is in `review`, and the log has a `run.claimed` line for `<id>` with `adopted` `true`

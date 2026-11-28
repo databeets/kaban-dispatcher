@@ -14,7 +14,7 @@ Status: planned, nothing built (2026-11-28). The first change is in `openspec/ch
 
 ## What it needs from the Kaban server
 
-The Kaban server is a separate project. This program is only a client of its HTTP API and event stream, as specified in that project's OpenSpec changes: board workflows (lane kinds, `skill`, `runner`, actor kinds, `outcomes`), runs (claim, report, open runs, `run.changed` events), actor identity (tokens), comments and the stream ping. It never reads or writes the server's data files.
+The Kaban server is a separate project. This program is only a client of its HTTP API and event stream, as specified in that project's OpenSpec changes: board workflows (lane kinds, `skill`, `runner`, actor kinds, `outcomes`), runs (claim, report, the card's run of its current visit, `run.changed` events), actor identity (tokens and `whoami`), comments and the stream ping. It never reads or writes the server's data files.
 
 ## Building
 

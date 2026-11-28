@@ -34,7 +34,7 @@ The program SHALL be run as `kaban-dispatcher [--config <file>] [--check]`, or w
 - **THEN** the exit status is 0 and standard output is one line matching `^kaban-dispatcher [0-9]+\.[0-9]+\.[0-9]+$`
 
 ### Requirement: Order of the start
-A start SHALL go in this order: the configuration (exit 3 on an error), one `dispatcher.started` line, reaching the server (exit 4), the token check (exit 5), connecting the event stream, and then the start-up sweep. Nothing SHALL be claimed before the token check has passed.
+A start SHALL go in this order: the configuration (exit 3 on an error), one `dispatcher.started` line, reaching the server (exit 4), the identity check (exit 5, or 3 for another actor), connecting the event stream, and then the start-up sweep. Nothing SHALL be claimed before the identity check has passed.
 
 #### Scenario: Started line first
 - **GIVEN** the server is running
@@ -60,8 +60,8 @@ At start the dispatcher SHALL send `GET /api/v1/boards` until it gets 200 with a
 - **WHEN** the dispatcher is started
 - **THEN** it exits with status 4
 
-### Requirement: The token check
-After reaching the server, the dispatcher SHALL send `POST /api/v1/boards/probe0/cards/task-0000/runs` with `{"actor": <actor>, "lane_revision": 1}`, with its token when it has one. An answer of 401 SHALL end the start with a `token.refused` line and exit status 5; any other answer SHALL pass.
+### Requirement: The identity check
+After reaching the server, the dispatcher SHALL send `GET /api/v1/whoami`, with its token when it has one. A 401 SHALL end the start with a `token.refused` line and exit status 5. `"identity": false` SHALL pass. `"identity": true` with an `actor` other than the configured one SHALL be a configuration error (exit 3). Any other answer counts as not reaching the server.
 
 #### Scenario: A token the server does not know
 - **GIVEN** the server runs with identity on, `F/d.token` holds a token of the right form that is in no tokens file, named by `server.token_file`, and card `<id>` is in `work`
@@ -73,10 +73,20 @@ After reaching the server, the dispatcher SHALL send `POST /api/v1/boards/probe0
 - **WHEN** the dispatcher is started
 - **THEN** it exits with status 5, and the `token.refused` line's `message` contains `server.token_file`
 
+#### Scenario: The token belongs to another actor
+- **GIVEN** the server runs with identity on, `server.token_file` holds the token of `dispatcher-2` while `actor` is `dispatcher`, and card `<id>` is in `work`
+- **WHEN** the dispatcher is started
+- **THEN** it exits with status 3 within 3 seconds, the card has no runs, and the log has a `config.invalid` line with `key` `"actor"` whose `message` contains both `dispatcher` and `dispatcher-2`
+
 #### Scenario: Identity off passes
-- **GIVEN** the server runs with identity off
+- **GIVEN** the server runs with identity off, and the dispatcher runs through a relay that records every request
 - **WHEN** the dispatcher is started and 3 seconds pass
-- **THEN** it is still running and the server has no board `probe0`
+- **THEN** it is still running, the relay has seen one `GET /api/v1/whoami`, and the relay has seen no `POST` request
+
+#### Scenario: A server without the identity request
+- **GIVEN** `C` with `start_timeout = 1`, and the dispatcher runs through a relay that answers `GET /api/v1/whoami` with 404 and passes every other request
+- **WHEN** the dispatcher is started
+- **THEN** it exits with status 4 and the log has a `request.failed` line with `path` `"/api/v1/whoami"` and `status` 404
 
 ### Requirement: Stopping on a signal
 On `SIGTERM` or `SIGINT` the dispatcher SHALL log `dispatcher.stopping`, claim nothing more, end every command it runs ("Ending a command" in `harness-command`), report each run it holds that is still open `failed` with a note that contains `stopped`, make the `failed` moves, and exit.
@@ -123,19 +133,19 @@ A dispatcher killed without a chance to stop leaves its open runs; the next star
 - **THEN** `r1` has `state` `"failed"` and a `note` that contains `restarted`, the card is in `broken`, and `S` has not been started again
 
 ### Requirement: Exit statuses
-The exit status SHALL be 0 after a stop in which every run held was reported or had ended, after a clean `--check`, and for `--help` and `--version`; 1 after a stop with a run left unreported; 2 for a usage error; 3 for a configuration error; 4 when the server was not reached at start; 5 when the server refused the token; 6 when `--check` found a problem on the server's side.
+The exit status SHALL be 0 after a stop in which every run held was reported or had ended, after a clean `--check`, and for `--help` and `--version`; 1 after a stop with a run left unreported; 2 for a usage error; 3 for a configuration error, including a token of another actor; 4 when the server was not reached at start; 5 when the server refused the token; 6 when `--check` found a problem on the server's side.
 
 #### Scenario: Statuses are distinct
 - **WHEN** the checker runs `kaban-dispatcher --nonsense`, then the dispatcher with `C` lacking `actor`, then the dispatcher with `start_timeout = 0` while nothing listens on `P`
 - **THEN** the exit statuses are 2, 3 and 4
 
 ### Requirement: Check mode
-With `--check`, the dispatcher SHALL validate the configuration, reach the server once, make the token check, read every served board and its workflow, log one `check.ok`, `check.problem` or `check.note` line per finding, and exit. It SHALL claim, report and move nothing, start no command and create no folder.
+With `--check`, the dispatcher SHALL validate the configuration, reach the server once, make the identity check, read every served board and its workflow, log one `check.ok`, `check.problem` or `check.note` line per finding, and exit. It SHALL send no `POST`, start no command and create no folder.
 
 #### Scenario: A clean check
-- **GIVEN** the server is running with board `build`, and card `<id>` is in `work`
+- **GIVEN** the server is running with board `build`, card `<id>` is in `work`, and the dispatcher runs through a relay that records every request
 - **WHEN** the checker runs `kaban-dispatcher --config C --check`
-- **THEN** the exit status is 0 within 5 seconds, the card has no runs, `S` has not been started, the folder `F/state` does not exist, and the log has a `check.ok` line for board `build`
+- **THEN** the exit status is 0 within 5 seconds, the relay has seen no `POST` request, the card has no runs, `S` has not been started, the folder `F/state` does not exist, and the log has a `check.ok` line for board `build`
 
 #### Scenario: A served lane whose skill is missing
 - **GIVEN** the server is running with board `build`, and `F/skills/do-work.md` does not exist

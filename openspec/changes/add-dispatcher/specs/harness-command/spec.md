@@ -86,7 +86,7 @@ Each run SHALL get a new folder `<state_dir>/runs/<board>/<card>/<run>-<claimed>
 - **THEN** `KABAN_RUN_DIR` as `S` recorded it is `F/state/runs/build/<id>/r1-<claimed>` with `<claimed>` the run's `claimed` time so written, and that folder still exists with mode 0700
 
 ### Requirement: Files of the run folder
-Before the command starts, the run folder SHALL hold `run.json` (the run as the claim answered it), `card.json` (the card with its `body`, as read for the claim) and `skill.md` (the skill file's bytes, or empty when the lane has no skill).
+Before the command starts, the run folder SHALL hold `run.json` (the run as the claim answered it), `card.json` (the card with its `body`, as read after the claim) and `skill.md` (the skill file's bytes, or empty when the lane has no skill).
 
 #### Scenario: The files the command finds
 - **GIVEN** the dispatcher is running

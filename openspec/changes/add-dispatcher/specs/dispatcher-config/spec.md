@@ -229,7 +229,7 @@ A profile's `reporter_token_file` SHALL NOT hold the same token as `server.token
 - **THEN** it is refused as a configuration error naming `profiles.stand-in.reporter_token_file`
 
 ### Requirement: Nothing is sent before the configuration is valid
-A configuration error SHALL be found before the dispatcher sends any request, starts any command or creates any run folder, and SHALL end the program with exit status 3.
+An error in the configuration file SHALL be found before the dispatcher sends any request, starts any command or creates any run folder, and SHALL end the program with exit status 3. A token of another actor, found by the identity check of the `dispatcher-command` spec, SHALL also end it with status 3 before anything is claimed.
 
 #### Scenario: Invalid configuration sends nothing
 - **GIVEN** `C` pointed at `Q` with `max_parallel = 0` in `stand-in`

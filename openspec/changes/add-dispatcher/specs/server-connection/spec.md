@@ -23,12 +23,12 @@ While it runs, the dispatcher SHALL keep exactly one connection to `GET /api/v1/
 - **THEN** the relay has seen exactly one open request to `/api/v1/events/stream`, with no query
 
 ### Requirement: Token on writes only
-With a token file named, the dispatcher SHALL send `Authorization: Bearer <token>` on every `POST` it makes, and SHALL send no `Authorization` header on any `GET`, the event stream included.
+With a token file named, the dispatcher SHALL send `Authorization: Bearer <token>` on every `POST` it makes and on `GET /api/v1/whoami`, and SHALL send no `Authorization` header on any other `GET`, the event stream included.
 
 #### Scenario: Header on the claim, none on reads
 - **GIVEN** the server runs with identity on, `C` names `server.token_file` holding the dispatcher's token `<D>`, and the dispatcher runs through a relay that records every request
 - **WHEN** card `<id>` is moved to `work` and 3 seconds pass
-- **THEN** the claim request has the header `Authorization` exactly `Bearer <D>`, and no `GET` request the relay recorded has an `Authorization` header
+- **THEN** the claim request has the header `Authorization` exactly `Bearer <D>`, the `GET /api/v1/whoami` request has the same header, and no other `GET` request the relay recorded has an `Authorization` header
 
 ### Requirement: A silent stream is dead
 The dispatcher SHALL count the stream as lost when it closes, fails, or brings no bytes at all (no event, ping or comment) for `stream_silence` seconds, log one `stream.lost` line with `reason` `closed`, `error` or `silent`, and reconnect.
@@ -95,7 +95,7 @@ Passing trouble with the server SHALL NOT end, signal or hold up a running comma
 An answer with a 4xx status other than 401 SHALL NOT be sent again, and SHALL be handled as the `run-dispatch` and `run-outcomes` specs state for that request.
 
 #### Scenario: A refused claim is sent once
-- **GIVEN** the dispatcher runs through a relay that records every request and answers every claim itself, without passing it on, with 409 and `{"error": "blocked", "reason": "blocked"}`
+- **GIVEN** the dispatcher runs through a relay that records every request and answers every claim itself, without passing it on, with 409 and `{"error": "not in an agent lane", "reason": "not-agent-lane"}`
 - **WHEN** card `<id>` is moved to `work` and 6 seconds pass, covering at least two sweeps
 - **THEN** the relay has seen exactly one claim request for `<id>`, the card has no runs, and the dispatcher is still running
 

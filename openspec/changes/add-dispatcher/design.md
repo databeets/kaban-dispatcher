@@ -4,11 +4,12 @@
 
 See `proposal.md` for why and what, and the seven specs for behaviour. This is a new repository with no code. What shapes the approach:
 
-- **The Kaban server** is a separate project. The dispatcher consumes its specs as they will stand once `add-board-workflows`, `add-actor-identity`, `add-card-comments`, `add-runs` and `add-stream-ping` are archived. What it uses:
-  - `GET /api/v1/boards`, `GET .../boards/<b>/workflow` (lanes with `kind`, `skill`, `runner`; `actors`; `outcomes`), `GET .../cards` (with `lane_revision`, `depends_on`, `run`), `GET .../cards/<id>` (with `body`), `POST .../cards/<id>/move` (with `revision`);
-  - runs: `POST .../cards/<id>/runs` (claim), `GET .../runs`, `GET .../runs/<run>`, `POST .../runs/<run>/report`, `GET .../boards/<b>/open-runs`, and the 409 `reason` values;
+- **The Kaban server** is a separate project. The dispatcher consumes its specs as they will stand once `add-board-workflows`, `add-actor-identity`, `add-card-comments`, `add-runs` (with its amendment for the dispatcher: one run per lane visit, the card's `run` as the visit's run, a move conditional on `lane_revision`, and `GET /api/v1/whoami`) and `add-stream-ping` are archived. What it uses:
+  - `GET /api/v1/boards`, `GET .../boards/<b>/workflow` (lanes with `kind`, `skill`, `runner`; `actors`; `outcomes`), `GET .../cards` (with `lane_revision`, `depends_on`, and `run`: `null` or the current visit's run as `id`, `state`, `runner`, `claimed_by`, `claimed`, `started`, `ended`), `GET .../cards/<id>` (with `body`), `POST .../cards/<id>/move` (with `lane_revision`);
+  - runs: `POST .../cards/<id>/runs` (claim; 409 `run-exists` carries the visit's `run`), `GET .../runs/<run>`, `POST .../runs/<run>/report`, and the 409 `reason` values;
   - the stream `GET /api/v1/events/stream` with `card.moved`, `card.updated`, `workflow.replaced`, `run.changed` and `stream.ping`;
-  - tokens: `Authorization: Bearer` on writes, 401 before 404 in the order of checks, and the client's `KABAN_URL`, `KABAN_BOARD`, `KABAN_ACTOR` and `KABAN_TOKEN`.
+  - identity: `GET /api/v1/whoami`, `Authorization: Bearer` on writes, and the client's `KABAN_URL`, `KABAN_BOARD`, `KABAN_ACTOR` and `KABAN_TOKEN`.
+- **It does not use** `GET .../cards/<id>/runs` or `GET .../boards/<b>/open-runs`: the card lists carry everything a sweep needs.
 - **The command-line client** `kaban` is what an agent inside a harness uses (`kaban card show`, `kaban run report`). It refuses to run when both `KABAN_TOKEN` and `KABAN_TOKEN_FILE` are set, so the command's environment must be clean of inherited `KABAN_` settings.
 - **AGENTS.md:** the configuration, command line, environment given to a command, log format and exit statuses stay free of anything Python-specific; checks live in `kaban-checks` and are never shown to the builder.
 - **The stack** is Python 3.14 with `uv`, as for the Kaban server and client, with the same quality gates.
@@ -45,7 +46,7 @@ These are the contract; a rewrite must keep them.
 | 0 | clean stop (every run held was reported or had ended); clean `--check`; `--help`, `--version` |
 | 1 | stopped with at least one run left unreported, or an internal error (decision 12) |
 | 2 | usage error |
-| 3 | configuration error |
+| 3 | configuration error, including a token whose actor is not `actor` |
 | 4 | server not reached at start (or by `--check`) |
 | 5 | token refused (401), at start or later; it wins over 1 |
 | 6 | `--check` found a problem on the server's side |
@@ -156,7 +157,7 @@ Placeholders: `{board}`, `{card}`, `{run}`, `{lane}`, `{run_dir}`, `{skill_file}
 
 The `<short reason>` is the operating system's error text, at most 200 code points, with the token filter applied.
 
-**Token check request:** `POST /api/v1/boards/probe0/cards/task-0000/runs` with `{"actor": <actor>, "lane_revision": 1}`. 401 fails; anything else passes. `task-0000` matches the card id pattern but no card ever has number 0, so no answer can be 201.
+**Identity check:** `GET /api/v1/whoami`, with the token when one is configured. 401: exit 5. `{"identity": false}`: passes (a configured token is then simply unused). `{"identity": true, "actor": a}` with `a` not the configured `actor`: `config.invalid` with `key` `actor`, naming both names, exit 3. Any other answer is passing trouble, retried within `start_timeout`, then exit 4. `--check` makes the same request, so it sends no write at all.
 
 A rewrite may change freely: `message` texts, the order of keys in a line, the module layout, how concurrency is done, and how output capping is done, as long as the stated bounds hold.
 
@@ -229,36 +230,42 @@ Rejected: an `asyncio` HTTP client written by hand on `asyncio.open_connection` 
 
 ### 5. At most one attempt per card and lane visit
 
-On the dispatcher's side, three in-memory sets, all keyed by `(board, card, lane_revision)` or `(board, card, run)`:
+**The rule is the server's.** A card has at most one run per `lane_revision`, and a claim for a card that has one is refused with 409 `run-exists`, carrying that run. The card list's `run` is that run, or `null`. So a sweep's candidates are the cards in served lanes whose `run` is `null`, read from one card list per board, with no request per card.
 
-- `attempted`: added before the claim request is sent, never removed. A key in it is never claimed again in this process, whatever the answer.
-- `claiming`: `(board, card)` while a claim request is in flight. A sweep's lost-run rule skips open runs of such cards, so a run whose claim answer has not arrived yet is not reported as lost.
-- `held`: runs this process holds, from the claim's 201 (or adoption) until its outcome is handled.
+**On the dispatcher's side, as defence,** three in-memory sets:
 
-And on the server's side, before every claim, the card's runs are read: a run at the card's current `lane_revision`, whatever its state, means `has-run`. The server's claim rule (`open-run`, `outcome-reported`, `lane-revision`) is the guarantee between processes; the read is what keeps a `failed` run from being retried, which the server would allow.
+- `attempted` `(board, card, lane_revision)`: added before a claim is sent, never removed. A key in it is not claimed again in this process, except for the one retry after a claim without an answer and for claims refused as `blocked` (the dispatcher's view of dependencies may lag the server's).
+- `claiming` `(board, card)`: while a claim request is in flight. The lost-run rule skips such cards, so a run whose claim answer has not arrived yet is not reported as lost.
+- `held` `(board, card, run)`: runs this process holds, from the claim's 201 (or adoption) until its outcome is handled.
 
 **Which cards a sweep or an event considers.** For a served board (workflow read and the actor listed under `actors.dispatcher`), each card in a served lane, in card number order:
 
-1. If the card has an open run held here: nothing (the held run's task watches it).
-2. If the card has an open run of another claimer, or its newest run is at its `lane_revision` (one read of `.../runs` when `run` is `null`): `has-run`, unless it is the dispatcher's own ended run not yet caught up (decision 8).
-3. If any `depends_on` card's lane is not of kind `done`: `blocked`.
-4. If the lane's skill cannot be read: `skill-missing`.
-5. If no slot: `no-slot`.
-6. If stopping: nothing.
-7. Else claim.
+1. `run` is held here: nothing (the held run's task watches it).
+2. `run` has `claimed_by` the actor, is ended and not held: catch-up (decision 8).
+3. `run` has `claimed_by` the actor, is open and not held: lost run (below).
+4. `run` is not `null`: `has-run`.
+5. Any `depends_on` card's lane is not of kind `done`: `blocked`.
+6. The lane's skill cannot be read: `skill-missing`.
+7. No slot: `no-slot`.
+8. Stopping: nothing.
+9. Else claim.
 
-`card.skipped` lines are kept in a set `(board, card, lane_revision, reason)` so each is written once.
+An event (`card.moved` into a served lane, `card.updated` with `depends_on`) reads that one card and applies the same steps.
 
-**Lost runs.** At every sweep, for every board the server lists, `GET .../open-runs`; each run with `claimed_by` equal to the actor, not in `held` and whose card is not in `claiming`, is reported `failed` (`restarted` during the start-up sweep, `lost` later) and then goes through the outcome move like any other.
+`card.skipped` and `claim.refused` lines are kept in a set `(board, card, lane_revision, reason)` so each is written once.
+
+**A claim without an answer** is sent once more after `retry_initial`. A 409 `run-exists` whose `run` has `claimed_by` the actor and `state` `claimed` is adopted: the run is then read with `GET .../runs/<run>` for `run.json`, and the held run starts as after a 201. A second unanswered claim is given up; if the server did record it, the lost-run rule reports it at the next sweep.
+
+**Lost runs.** At every sweep, for every board the server lists (served or not), the card list is read; each card whose `run` is open, has `claimed_by` the actor, is not in `held` and is not in `claiming`, has that run reported `failed` (`restarted` during the start-up sweep, `lost` later), which then goes through the outcome move like any other. An open run is always the current visit's, because a move out of the lane ends it, so the card lists show every open run.
 
 ### 6. The life of a held run
 
 One task per held run:
 
-1. **Prepare:** write the run folder (`run.json` from the claim's answer, `card.json` from the card read for the claim, `skill.md` from the skill read for the claim).
+1. **Prepare:** read the card with its body (`GET .../cards/<id>`, retried on passing trouble), and write the run folder (`run.json` from the claim's answer, `card.json` from that read, `skill.md` from the skill read before the claim).
 2. **Start** through the adapter. `StartFailed`: report `failed` (`start-failed`), go to 6.
 3. **Mark running:** report `running`, retried on passing trouble in the background; a 409 `run-ended` sets the run-ended flag.
-4. **Watch** for the first of: the command's exit; the time limit (`timeout` from the start); the run-ended flag (set by a `run.changed` event for this run with an ended state, by a sweep that sees the card's `run` no longer this one, or by step 3); the stop flag.
+4. **Watch** for the first of: the command's exit; the time limit (`timeout` from the start); the run-ended flag (set by a `run.changed` event for this run with an ended state, by a sweep whose card list shows this run ended or the card's `run` no longer this one, or by step 3); the stop flag.
    - time limit: `command.stopping` `timeout`, then end the command (decision 7);
    - run ended: wait up to `exit_grace` for the exit, then `command.stopping` `run-ended` and end the command;
    - stop: `command.stopping` `dispatcher-stopping`, end the command.
@@ -279,11 +286,12 @@ One task per held run:
 For a run that has ended:
 
 1. `end_reason` `card-moved`: `move.skipped` `card-moved`.
-2. Read the workflow and the card. Target is `outcomes[run.lane][run.state]`. None: `move.skipped` `no-target`.
-3. If the card's `lane` or `lane_revision` differs from the run's: `move.skipped` `card-elsewhere`.
-4. `POST .../move` with `{"lane": target, "actor": actor, "revision": card.revision}`. 200: `card.moved`. 409 with a `card` key (stale revision): re-read and go to 3, up to 3 attempts in all. Any other refusal: `move.refused`. Passing trouble: retried with the delays.
+2. Read the workflow. Target is `outcomes[run.lane][run.state]`. None: `move.skipped` `no-target`.
+3. `POST .../move` with `{"lane": target, "actor": actor, "lane_revision": run.lane_revision}`, once. 200: `card.moved`. 409: the card has left that visit, `move.skipped` `card-elsewhere`. Any other refusal: `move.refused`. Passing trouble: retried with the delays.
 
-**Catch-up:** a sweep that finds, in a served lane, a card whose newest run is at its `lane_revision`, claimed by the actor, ended with `end_reason` `reported`, not held and not yet in the `caught_up` set, adds it there and runs steps 2 to 4. A run reported `failed` by the lost-run rule goes the same way at once.
+No card read and no `revision` are needed: the `lane_revision` condition is exactly "only if the card is still on this visit", and edits or comments in between do not matter.
+
+**Catch-up:** a sweep that finds, in a served lane, a card whose `run` has `claimed_by` the actor, an ended `state`, is not held and is not yet in the `caught_up` set, adds it there and runs steps 2 and 3 with the run's `lane` and the card's `lane_revision`. Such a run was always ended by a report, since a move out of the lane would have made the card's `run` `null`. A run reported `failed` by the lost-run rule goes the same way at once.
 
 ### 9. Dependencies
 
@@ -299,7 +307,7 @@ Development only, as in the Kaban server and client: `ruff`, `mypy`, `pytest`, a
 
 ### 10. Retry delays
 
-`Backoff(initial, maximum)`: `initial`, then double, at most `maximum`; `reset()` after a success. One `Backoff` per thing retried (the stream; each held run's report or read; each outcome move), so one failing request never slows another. Retried: the stream, `running` and `failed` reports, the read of a run after its command ended, and an outcome move's reads and move. Not retried: claims (one attempt, then the adoption read of the `run-dispatch` spec), sweeps (the next trigger runs a new one), and every 4xx answer other than 401.
+`Backoff(initial, maximum)`: `initial`, then double, at most `maximum`; `reset()` after a success. One `Backoff` per thing retried (the stream; each held run's report or read; each outcome move), so one failing request never slows another. Retried: the stream, `running` and `failed` reports, the card read after a claim, the read of a run after its command ended, and an outcome move's workflow read and move. Not retried: claims (one retry after no answer, decision 5), sweeps (the next trigger runs a new one), and every 4xx answer other than 401.
 
 A 401 on any request sets the stop flag with `reason` `token-refused` and the final status 5.
 
@@ -307,7 +315,7 @@ A 401 on any request sets the stop flag with `reason` `token-refused` and the fi
 
 - **Start:** decisions in the order of the `dispatcher-command` spec. `state_dir` is created after the configuration is valid and before the started line.
 - **Stop:** `SIGTERM` and `SIGINT` handlers set the stop flag (`loop.add_signal_handler`). The stop deadline is `stop_timeout` from the first signal; held runs end their commands, report and move as in decision 6; a task still not done at the deadline is cancelled and logged `run.unreported`. A second signal calls `kill()` on every handle at once.
-- **`--check`:** the configuration, one `GET /api/v1/boards` (exit 4 on failure), the token request (exit 5 on 401), then for each served board its workflow: `board-missing` for a named board the server does not list, `not-dispatcher` for a board with a served lane where the actor is not listed, `skill-missing` for each served lane whose skill cannot be read, `profile-unused` for a profile no served lane names. It writes nothing on disk.
+- **`--check`:** the configuration, one `GET /api/v1/boards` (exit 4 on failure), `GET /api/v1/whoami` (exit 5 on 401, 3 for another actor), then for each served board its workflow: `board-missing` for a named board the server does not list, `not-dispatcher` for a board with a served lane where the actor is not listed, `skill-missing` for each served lane whose skill cannot be read, `profile-unused` for a profile no served lane names. It sends no `POST` and writes nothing on disk.
 
 ### 12. Internal errors
 
@@ -372,13 +380,13 @@ with a skill file that tells the agent to read the card with `kaban card show "$
 1. [Two dispatchers sharing one actor name would report each other's runs `failed` as lost] → each dispatcher needs its own actor (proposal, assumption 34), stated in the README and the configuration's comment. A run carries only `claimed_by`, so nothing on the server can tell them apart.
 2. [A dispatcher killed from outside leaves its commands running] → its runs are reported `failed` at the next start and the server refuses later reports on them; the owner may still have to end an orphaned process by hand. Decision 7 says why it does not kill by pid.
 3. [Grandchildren that start their own session escape `killpg`] → stated in the README; a container adapter later can contain them.
-4. [The token check uses a request no server can accept] → it relies on the Kaban rule that the token is judged before the board and card (request-safety, "Order of checks"). If that order changes, the check would pass a bad token, and the first claim's 401 would still stop the dispatcher with status 5.
+4. [A server without `GET /api/v1/whoami` (the amended `add-runs` not deployed)] → the start ends with status 4 and a `request.failed` line naming that path, so the mismatch is visible at once.
 5. [Blocked is computed here as well as on the server] → the server's `blocked` refusal still guards; a disagreement only costs one refused claim and a `claim.refused` line.
-6. [One read of `.../runs` per waiting card per sweep] → cost grows with the number of cards waiting in served lanes, not with the board; with a 30 s interval that is small. A card list key for the newest run would remove it (reported to the orchestrator).
+6. [Each sweep reads one card list per board on the server, served or not, for the lost-run rule] → one request per board per interval; acceptable for one owner's boards.
 7. [Stale threads after a request time-out] → each holds one socket until the server answers or the socket time limit ends it; bounded by `request_timeout`.
 8. [The output file may hold a token the command printed] → it stays in a folder only the user can read and is never copied anywhere (assumption 38).
 9. [Without `stream.ping` on the server] (if that change were not built) → a quiet stream is taken as dead every `stream_silence` seconds and reconnected, followed by a sweep: noisy but correct.
-10. [A configuration with many boards and `boards` left out] → each sweep reads every board's workflow, card list and open runs; acceptable for one owner's boards.
+10. [A configuration with many boards and `boards` left out] → each sweep reads every board's workflow and card list; acceptable for one owner's boards.
 
 ## Migration Plan
 

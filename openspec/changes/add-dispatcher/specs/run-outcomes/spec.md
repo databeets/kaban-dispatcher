@@ -50,23 +50,28 @@ When the workflow names no lane for the run's lane and outcome, the dispatcher S
 - **THEN** the card is still in `work` at `revision` 2, and the log has a `move.skipped` line for it with `outcome` `"failed"` and `reason` `"no-target"`
 
 ### Requirement: The move uses the workflow as it is
-The dispatcher SHALL read the board's workflow and the card when it makes an outcome move, and SHALL use the `outcomes` and the card's `revision` read then.
+The dispatcher SHALL read the board's workflow when it makes an outcome move, and SHALL use the `outcomes` read then.
 
 #### Scenario: Outcomes changed during the run
 - **GIVEN** the dispatcher is running, and `S` waits until the owner has replaced the workflow of `build` with `W` in which `outcomes.work.done` is `"asked"`, and then reports `done`
 - **WHEN** card `<id>` is moved to `work`, and the owner then replaces the workflow
 - **THEN** within 3 seconds of `S`'s exit the card is in `asked`
 
-### Requirement: A card edited before the move
-When the move is refused because the card's revision changed, and the card is still at the run's lane and `lane_revision`, the dispatcher SHALL read the card again and retry, up to 3 attempts in all.
+### Requirement: The move names the visit
+The outcome move SHALL name the run's `lane_revision` and no `revision`, and SHALL be sent once. An edit or comment on the card since the claim SHALL NOT stop it. A 409 answer SHALL mean the card has left that visit: the dispatcher SHALL log one `move.skipped` line with `reason` `card-elsewhere` and do nothing more.
 
 #### Scenario: The agent edits the card after reporting
 - **GIVEN** the dispatcher is running, and `S` reports `done`, then edits its card's title through the API, and exits 0
 - **WHEN** card `<id>` is moved to `work`
-- **THEN** within 3 seconds of `S`'s exit the card is in `review` with the new title
+- **THEN** within 3 seconds of `S`'s exit the card is in `review` with the new title, and the move request carried `lane_revision` 2
+
+#### Scenario: Moved by the owner after the report
+- **GIVEN** the dispatcher is running, and `S` reports `done`, then waits until the owner has moved its card to `todo`, and exits 0
+- **WHEN** card `<id>` is moved to `work`, and after the report the owner moves it to `todo`
+- **THEN** 3 seconds after `S`'s exit the card is still in `todo`, and the log has a `move.skipped` line for it with `outcome` `"done"` and `reason` `"card-elsewhere"`
 
 ### Requirement: A card that left the lane
-When the run ended with `end_reason` `card-moved`, or the card is no longer at the run's lane and `lane_revision` when the move would be made, the dispatcher SHALL NOT move it, and SHALL log one `move.skipped` line with `reason` `card-moved` or `card-elsewhere`.
+When the run ended with `end_reason` `card-moved`, the dispatcher SHALL NOT try a move, and SHALL log one `move.skipped` line with `reason` `card-moved`.
 
 #### Scenario: Pulled back by the owner
 - **GIVEN** the dispatcher is running and `S` sleeps, and card `<id>` was moved to `work` and its run is `running`
@@ -116,7 +121,7 @@ When a `failed` report of the dispatcher is refused because the run has already 
 - **THEN** the run has `note` `"Stop."` and `ended_by` `"owner"`, the log has a `report.refused` line for the run with `status` 409 and `reason` `"run-ended"`, and within 5 seconds of `S`'s exit the card is in `broken`
 
 ### Requirement: Outcomes nobody moved are caught up
-At every sweep, for a card in a served lane whose newest run is at the card's `lane_revision`, was claimed by the dispatcher's actor, has ended by a report and is not held, the dispatcher SHALL make that outcome's move once in its life.
+At every sweep, for a card in a served lane whose `run`, as the card list shows it, was claimed by the dispatcher's actor, has ended and is not held, the dispatcher SHALL make that outcome's move once in its life.
 
 #### Scenario: Done reported while no dispatcher ran
 - **GIVEN** card `<id>` is in `work` with run `r1`, claimed through the API by `dispatcher` with `"reporter": "agent:stand-in"` and reported `done` by `agent:stand-in`
