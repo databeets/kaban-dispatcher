@@ -34,13 +34,31 @@ The program SHALL be run as `kaban-dispatcher [--config <file>] [--check]`, or w
 - **THEN** the exit status is 0 and standard output is one line matching `^kaban-dispatcher [0-9]+\.[0-9]+\.[0-9]+$`
 
 ### Requirement: Order of the start
-A start SHALL go in this order: the configuration (exit 3 on an error), one `dispatcher.started` line, reaching the server (exit 4), the identity check (exit 5, or 3 for another actor), connecting the event stream, and then the start-up sweep. Nothing SHALL be claimed before the identity check has passed.
+A start SHALL go in this order: the configuration (exit 3 on an error), the lock on the state directory (exit 3), one `dispatcher.started` line, reaching the server (exit 4), the identity check (exit 5, or 3 for another actor), connecting the event stream, and then the start-up sweep. Nothing SHALL be claimed before the identity check has passed.
 
 #### Scenario: Started line first
 - **GIVEN** the server is running
 - **WHEN** the dispatcher is started
 - **THEN** the first line of the log has `event` `"dispatcher.started"`, `actor` `"dispatcher"`, a `pid` equal to the dispatcher's process id, a `version`, and `settings`
 - **AND** a `stream.connected` line comes before the first `sweep.started` line, whose `trigger` is `"start"`
+
+### Requirement: One dispatcher per state directory
+At start, after the configuration is valid, the dispatcher SHALL take an exclusive advisory lock on the file `lock` in `state_dir`, without waiting, and hold it until it exits. If another process holds it, the dispatcher SHALL exit with status 3 after one `config.invalid` line with `key` `"state_dir"` saying that another dispatcher is using that state directory, having sent no request that changes anything on the server. `--check` SHALL take no lock.
+
+#### Scenario: A second dispatcher on the same state directory refuses
+- **GIVEN** the dispatcher is running
+- **WHEN** a second `kaban-dispatcher --config C` is started with `F` as its working directory, and after it has exited card `<id>` is moved to `work` and 3 seconds pass
+- **THEN** the second exits with status 3 within 2 seconds, its standard error is one `config.invalid` line with `key` `"state_dir"`, the first is still running, and the card has exactly one run, claimed by `dispatcher`, and `S` has been started exactly once
+
+#### Scenario: Started after the first has exited
+- **GIVEN** the dispatcher was running and was signalled, and has exited
+- **WHEN** the dispatcher is started again and card `<id>` is moved to `work`
+- **THEN** within 3 seconds the card has a run claimed by `dispatcher`
+
+#### Scenario: Check runs beside a running dispatcher
+- **GIVEN** the server is running with board `build`, and the dispatcher is running
+- **WHEN** the checker runs `kaban-dispatcher --config C --check`
+- **THEN** the exit status is 0 and the dispatcher is still running
 
 ### Requirement: Reaching the server at start
 At start the dispatcher SHALL send `GET /api/v1/boards` until it gets 200 with a `boards` list, waiting the retry delays of the `server-connection` spec between attempts, for at most `start_timeout` seconds (one attempt when it is 0); then it SHALL exit with status 4 and a `request.failed` line for each attempt.
@@ -61,12 +79,12 @@ At start the dispatcher SHALL send `GET /api/v1/boards` until it gets 200 with a
 - **THEN** it exits with status 4
 
 ### Requirement: The identity check
-After reaching the server, the dispatcher SHALL send `GET /api/v1/whoami`, with its token when it has one. A 401 SHALL end the start with a `token.refused` line and exit status 5. `"identity": false` SHALL pass. `"identity": true` with an `actor` other than the configured one SHALL be a configuration error (exit 3). Any other answer counts as not reaching the server.
+After reaching the server, the dispatcher SHALL send `GET /api/v1/whoami`, with its token when it has one. A 401 SHALL end the start with a `token.refused` line, no `dispatcher.stopping` line, and exit status 5. `"identity": false` SHALL pass. `"identity": true` with an `actor` other than the configured one SHALL be a configuration error (exit 3). Any other answer counts as not reaching the server.
 
 #### Scenario: A token the server does not know
 - **GIVEN** the server runs with identity on, `F/d.token` holds a token of the right form that is in no tokens file, named by `server.token_file`, and card `<id>` is in `work`
 - **WHEN** the dispatcher is started
-- **THEN** it exits with status 5 within 3 seconds, the card has no runs, and standard error does not contain the token
+- **THEN** it exits with status 5 within 3 seconds, the card has no runs, standard error does not contain the token, and the log has a `token.refused` line and no `dispatcher.stopping` line
 
 #### Scenario: No token while identity is on
 - **GIVEN** the server runs with identity on and `C` names no `server.token_file`
@@ -132,20 +150,39 @@ A dispatcher killed without a chance to stop leaves its open runs; the next star
 - **WHEN** the dispatcher is started again and 5 seconds pass
 - **THEN** `r1` has `state` `"failed"` and a `note` that contains `restarted`, the card is in `broken`, and `S` has not been started again
 
+### Requirement: A command left by a killed dispatcher is ended
+At its start-up sweep, for each open run of its own that it reports `failed` as restarted and whose run folder holds `process.json`: if a process with that `pgid` is alive and its start time equals `start_time`, the dispatcher SHALL end that process group as "Ending a command" (`harness-command`) states, with a `command.stopping` line with `reason` `restarted`, before it reports the run. A live process with another start time, or a run without the record, SHALL get no signal.
+
+#### Scenario: The old command is ended at the next start
+- **GIVEN** `C` with `kill_grace = 1`, the dispatcher is running, `S` sleeps, card `<id>` was moved to `work` and its run `r1` is `running`, and the dispatcher is then killed with `SIGKILL`
+- **WHEN** the dispatcher is started again
+- **THEN** within 5 seconds `S` records `SIGTERM` and no process of `S`'s process group is left, `r1` has `state` `"failed"` and a `note` that contains `restarted`, the log has a `command.stopping` line for `r1` with `reason` `"restarted"` before its `run.reported` line, and the card is in `broken`
+- **AND** the `run.changed` event that ended `r1` came after `S` recorded `SIGTERM`, and the card has no run but `r1` until the owner moves it to `work` again
+
+#### Scenario: A reused process id is left alone
+- **GIVEN** the dispatcher is running, `S` sleeps, card `<id>` was moved to `work` and its run `r1` is `running`, the dispatcher is then killed with `SIGKILL` and its `S` ended by the checker, and the checker writes the process group id of a sleeping process of its own into the `pgid` of `r1`'s `process.json`, keeping `start_time`
+- **WHEN** the dispatcher is started again and 5 seconds pass
+- **THEN** the checker's process has received no signal and is still running, and `r1` has `state` `"failed"` and a `note` that contains `restarted`
+
 ### Requirement: Exit statuses
-The exit status SHALL be 0 after a stop in which every run held was reported or had ended, after a clean `--check`, and for `--help` and `--version`; 1 after a stop with a run left unreported; 2 for a usage error; 3 for a configuration error, including a token of another actor; 4 when the server was not reached at start; 5 when the server refused the token; 6 when `--check` found a problem on the server's side.
+The exit status SHALL be 0 after a stop in which every run held was reported, had ended, or had its report refused, after a clean `--check`, and for `--help` and `--version`; 1 after a stop with a run left unreported; 2 for a usage error; 3 for a configuration error, including a token of another actor, a file others may read, and a state directory in use; 4 when the server was not reached at start; 5 when the server refused the token; 6 when `--check` found a problem on the server's side.
 
 #### Scenario: Statuses are distinct
 - **WHEN** the checker runs `kaban-dispatcher --nonsense`, then the dispatcher with `C` lacking `actor`, then the dispatcher with `start_timeout = 0` while nothing listens on `P`
 - **THEN** the exit statuses are 2, 3 and 4
 
 ### Requirement: Check mode
-With `--check`, the dispatcher SHALL validate the configuration, reach the server once, make the identity check, read every served board and its workflow, log one `check.ok`, `check.problem` or `check.note` line per finding, and exit. It SHALL send no `POST`, start no command and create no folder.
+With `--check`, the dispatcher SHALL validate the configuration, reach the server once, make the identity check, read every served board and its workflow, log one `check.ok`, `check.problem` or `check.note` line per finding, and exit. It SHALL send no `POST`, start no command and create no folder; it SHALL append its lines to `log_file` when set, creating the file if missing.
 
 #### Scenario: A clean check
 - **GIVEN** the server is running with board `build`, card `<id>` is in `work`, and the dispatcher runs through a relay that records every request
 - **WHEN** the checker runs `kaban-dispatcher --config C --check`
 - **THEN** the exit status is 0 within 5 seconds, the relay has seen no `POST` request, the card has no runs, `S` has not been started, the folder `F/state` does not exist, and the log has a `check.ok` line for board `build`
+
+#### Scenario: Check writes to the log file
+- **GIVEN** the server is running with board `build`, `C` has `log_file = "check.log"`, and `F/check.log` does not exist
+- **WHEN** the checker runs `kaban-dispatcher --config C --check`
+- **THEN** the exit status is 0, `F/check.log` exists and its lines equal the lines of standard error, and the folder `F/state` does not exist
 
 #### Scenario: A served lane whose skill is missing
 - **GIVEN** the server is running with board `build`, and `F/skills/do-work.md` does not exist
@@ -176,3 +213,10 @@ With `--check`, the dispatcher SHALL validate the configuration, reach the serve
 - **GIVEN** the server runs with identity on and `C` names no `server.token_file`
 - **WHEN** the checker runs `kaban-dispatcher --config C --check`
 - **THEN** the exit status is 5
+
+### Requirement: The README states the same-user limit
+The repository's `README.md` SHALL say that the command runs as the user who runs the dispatcher and can read whatever that user can, the dispatcher's own token and other profiles' tokens included; that the reporter token is not a security boundary; and that an agent that is not trusted must run in a sandbox or as another user, which this version does not provide.
+
+#### Scenario: The limit is written down
+- **WHEN** the checker reads `README.md` at the repository's root
+- **THEN** it holds a section that says the command runs as the dispatcher's user and can read that user's files and the dispatcher's token, contains `not a security boundary`, and names a sandbox or another user as needed for an agent that is not trusted

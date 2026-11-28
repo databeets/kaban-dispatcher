@@ -122,7 +122,7 @@ The table `profiles` SHALL hold 1 to 50 profiles, each a table whose key is the 
 - **THEN** it is refused as a configuration error naming `profiles`
 
 ### Requirement: Profile keys
-A profile SHALL hold `command` and `reporter` (both required), and `workdir` (default: the run folder), `timeout` (seconds, 0.1 to 604,800, default 3,600), `max_parallel` (integer, 1 to 64, default 1), `reporter_token_file` (default none), `output_limit` (bytes, integer, 1,024 to 1,073,741,824, default 1,048,576) and `env` (default none).
+A profile SHALL hold `command` and `reporter` (both required), and `workdir` (default: the run folder), `timeout` (seconds, 0.1 to 604,800, default 3,600), `max_parallel` (integer, 1 to 64, default 1), `reporter_token_file` (default none), `output_limit` (bytes, integer, 1,024 to 1,073,741,824, default 1,048,576), `env` (default none) and `inherit_env` (default none).
 
 #### Scenario: Reporter missing
 - **GIVEN** `C` without `reporter` in `stand-in`
@@ -168,6 +168,19 @@ The program (the first element of `command`, with placeholders filled in as empt
 - **WHEN** the dispatcher is started
 - **THEN** it is refused as a configuration error naming `profiles.stand-in.env.KABAN_ACTOR`
 
+### Requirement: Inherited names
+`inherit_env` SHALL be a list of 0 to 100 distinct names matching `^[A-Za-z_][A-Za-z0-9_]*$`, none starting with `KABAN_`: the variables of the dispatcher's own environment that the command also gets ("Environment of the command" in `harness-command`).
+
+#### Scenario: A Kaban name to inherit
+- **GIVEN** `C` with `inherit_env = ["CHECK_MARK", "KABAN_TOKEN_FILE"]` in `stand-in`
+- **WHEN** the dispatcher is started
+- **THEN** it is refused as a configuration error naming `profiles.stand-in.inherit_env[1]`
+
+#### Scenario: Inherited names given as one string
+- **GIVEN** `C` with `inherit_env = "CHECK_MARK"` in `stand-in`
+- **WHEN** the dispatcher is started
+- **THEN** it is refused as a configuration error naming `profiles.stand-in.inherit_env`
+
 ### Requirement: Paths
 `state_dir`, `skills_dir`, `log_file`, `server.token_file`, and each profile's `workdir` and `reporter_token_file` SHALL be taken from the configuration file's folder when relative. `skills_dir` and every `workdir` SHALL be existing folders. `state_dir` SHALL be created, with mode 0700, if missing.
 
@@ -204,6 +217,19 @@ A token file SHALL hold exactly one token, `kaban_` and 64 lowercase hexadecimal
 - **WHEN** the dispatcher is started
 - **THEN** it is refused as a configuration error naming `profiles.stand-in.reporter_token_file`, whose message contains the file's path
 
+### Requirement: Files only the user may use
+The configuration file, and every token file it names, SHALL be refused as a configuration error, naming the file's path (and for a token file its key), when its permissions let the group or others read or write it.
+
+#### Scenario: A token file others may read
+- **GIVEN** `F/d.token` holds a token, has mode 0644, and is named by `server.token_file`
+- **WHEN** the dispatcher is started
+- **THEN** it is refused as a configuration error naming `server.token_file`, whose message contains the file's path
+
+#### Scenario: A configuration file the group may write
+- **GIVEN** `C` has mode 0620
+- **WHEN** the dispatcher is started
+- **THEN** the exit status is 3, standard error is one `config.invalid` line whose `message` contains the path of `C`, and nothing was sent
+
 ### Requirement: No tokens in the configuration
 A string anywhere in the configuration file that contains `kaban_` followed by 64 hexadecimal characters SHALL be refused as a configuration error naming its key, and the message SHALL NOT contain that text.
 
@@ -213,12 +239,25 @@ A string anywhere in the configuration file that contains `kaban_` followed by 6
 - **THEN** it is refused as a configuration error naming `profiles.stand-in.env.HARNESS_KEY`, and standard error does not contain `0123456789abcdef0123456789abcdef`
 
 ### Requirement: Tokens only over a safe address
-When any token file is named and `url` starts with `http://`, its host SHALL be `127.0.0.1`, `localhost` or `[::1]`; otherwise the start SHALL be refused as a configuration error naming `server.url`.
+The dispatcher SHALL keep the Kaban client's rule ("No token in clear text to another host", `cli-basics`): when any token file is named and `url` starts with `http://`, its host SHALL be `127.0.0.1` or `localhost`, and any other host, `[::1]` included, SHALL be refused at start as a configuration error naming `server.url`. A `url` starting with `https://` is not limited by this rule.
 
 #### Scenario: Plain HTTP to another host with a token
 - **GIVEN** `C` with `url = "http://kaban.example:4100"` and a valid token file named by `server.token_file`
 - **WHEN** the dispatcher is started
 - **THEN** it is refused as a configuration error naming `server.url`
+
+#### Scenario: Plain HTTP to the IPv6 loopback address with a token
+- **GIVEN** a listener of the checker's on `[::1]:Q` records every connection it accepts, and `C` has `url = "http://[::1]:Q"` and a valid token file named by `reporter_token_file` in `stand-in`
+- **WHEN** the dispatcher is started
+- **THEN** it is refused as a configuration error naming `server.url`, and the listener has accepted no connection
+
+### Requirement: A token to localhost goes to 127.0.0.1
+As the Kaban client does ("A token to localhost goes to 127.0.0.1", `cli-basics`), when any token file is named and `url` is `http://localhost` with or without a port, the dispatcher SHALL connect to `127.0.0.1` at that port and to no other address, whatever `localhost` resolves to on the machine; in particular it SHALL NOT connect to `[::1]`.
+
+#### Scenario: localhost reaches 127.0.0.1 and not the IPv6 loopback address
+- **GIVEN** the server runs with identity on at `127.0.0.1:P`, a listener of the checker's on `[::1]:P` records every connection it accepts, and `C` has `url = "http://localhost:P"` and `server.token_file` holding the dispatcher's token
+- **WHEN** the dispatcher is started and card `<id>` is moved to `work`
+- **THEN** within 3 seconds the card has a run claimed by `dispatcher`, and the listener on `[::1]:P` has accepted no connection
 
 ### Requirement: The reporter's token is not the dispatcher's
 A profile's `reporter_token_file` SHALL NOT hold the same token as `server.token_file`.
@@ -237,7 +276,7 @@ An error in the configuration file SHALL be found before the dispatcher sends an
 - **THEN** the exit status is 3, the stand-in server has received no request, and `S` has not been started
 
 ### Requirement: Settings in effect are logged
-The `dispatcher.started` line SHALL carry `settings`: the whole configuration as a JSON object with every default filled in, paths absolute, and token files as paths only.
+The `dispatcher.started` line SHALL carry `settings`: the whole configuration as a JSON object with every default filled in, paths absolute, and token files as paths only. It SHALL hold no token and no value of any profile's `env`: each `env` value SHALL be written `"***"`, its name kept.
 
 #### Scenario: Defaults are visible
 - **GIVEN** `C` without the `timing` table
@@ -248,3 +287,8 @@ The `dispatcher.started` line SHALL carry `settings`: the whole configuration as
 - **GIVEN** `C` as defined
 - **WHEN** the dispatcher is started
 - **THEN** the `dispatcher.started` line has `settings.max_runs` 4, `settings.profiles.stand-in.max_parallel` 1, `settings.profiles.stand-in.output_limit` 1048576, `settings.profiles.stand-in.workdir` `null` and `settings.state_dir` equal to the absolute path of `F/state`
+
+#### Scenario: Extra environment values are hidden
+- **GIVEN** `C` with `env = { HARNESS_MODE = "plan-value-mark" }` and `inherit_env = ["CHECK_MARK"]` in `stand-in`
+- **WHEN** the dispatcher is started
+- **THEN** the `dispatcher.started` line has `settings.profiles.stand-in.env` equal to `{"HARNESS_MODE": "***"}` and `settings.profiles.stand-in.inherit_env` equal to `["CHECK_MARK"]`, and no line of the log contains `plan-value-mark`

@@ -6,7 +6,7 @@ Decides which cards the dispatcher claims and when: only cards in `agent` lanes 
 
 Fixture shared by every `dispatcher-*`, `run-*`, `harness-command` and `server-connection` spec. "The server" is a Kaban server started by its documented command on a free port `P` with an empty data directory and identity off, unless a scenario says otherwise. Workflow `W` is `{"start": "todo", "lanes": [{"slug": "todo", "name": "To do", "kind": "queue"}, {"slug": "work", "name": "Work", "kind": "agent", "skill": "do-work", "runner": "stand-in"}, {"slug": "other", "name": "Other", "kind": "agent", "skill": "do-work", "runner": "elsewhere"}, {"slug": "review", "name": "Review", "kind": "gate"}, {"slug": "asked", "name": "Asked", "kind": "gate"}, {"slug": "broken", "name": "Broken", "kind": "gate"}, {"slug": "done", "name": "Done", "kind": "done"}], "transitions": [{"from": "*", "to": "*", "by": ["owner", "dispatcher"]}], "actors": {"owner": ["owner"], "dispatcher": ["dispatcher", "dispatcher-2"]}, "outcomes": {"work": {"done": "review", "needs-input": "asked", "failed": "broken"}}}`. Board `build` is created on the server by `owner` with `W`. "Card `<id>` in `work`" means a card created on `build` by `owner` and then moved to `work` by `owner`, so its `lane_revision` is 2; a second such card is `<id2>`, created after `<id>`.
 
-`F` is a new empty folder holding the configuration file `C` (`F/dispatcher.toml`) and the folder `F/skills` with the file `do-work.md`, whose content is `Do the work.` and a line feed. `S` is a stand-in program of the checker's, named by an absolute path, that records its arguments, environment, working directory, process group, standard input, the files its environment names and every signal it receives, and then acts as the scenario says. "`S` reports `<state>`" means it reports that outcome on its run through the Kaban API (or the `kaban` client) with the actor and token in its environment, and then exits 0; "`S` exits `<n>`" means it exits with that status without reporting; "`S` sleeps" means it waits until it is ended. `C` is:
+`F` is a new empty folder holding the configuration file `C` (`F/dispatcher.toml`, mode 0600, as every configuration and token file a scenario writes unless it says otherwise) and the folder `F/skills` with the file `do-work.md`, whose content is `Do the work.` and a line feed. `S` is a stand-in program of the checker's, named by an absolute path, that records its arguments, environment, working directory, process group, standard input, the files its environment names and every signal it receives, and then acts as the scenario says. "`S` reports `<state>`" means it reports that outcome on its run through the Kaban API (or the `kaban` client) with the actor and token in its environment, and then exits 0; "`S` exits `<n>`" means it exits with that status without reporting; "`S` sleeps" means it waits until it is ended. `C` is:
 
 ```
 actor = "dispatcher"
@@ -109,7 +109,7 @@ A card in a served lane SHALL be claimed only when its `run`, as the card list s
 - **THEN** the card has exactly one run, `r1` is still `claimed` with `claimed_by` `"dispatcher-2"`, and `S` has not been started
 
 ### Requirement: One attempt per lane visit
-The dispatcher SHALL NOT claim a card whose `run` is not `null`, whether that run is open, `done`, `needs-input` or `failed`, and SHALL log one `card.skipped` line with `reason` `has-run` for it unless it holds that run. It SHALL send at most one claim per board, card and `lane_revision`, apart from the retry of "A claim without an answer" and claims refused as `blocked`. A new attempt needs a new visit.
+The dispatcher SHALL NOT claim a card whose `run` is not `null`, whether that run is open, `done`, `needs-input` or `failed`, and SHALL log one `card.skipped` line with `reason` `has-run` for it unless it holds that run, its own finished run included. It SHALL send at most one claim per board, card and `lane_revision`, apart from "A claim without an answer", "A claim given up is made again" and claims refused as `blocked`. A new attempt needs a new visit.
 
 #### Scenario: A failed run is not retried
 - **GIVEN** card `<id>` is in `work` with run `r1`, claimed through the API by `dispatcher-2` and reported `failed` by it
@@ -120,6 +120,11 @@ The dispatcher SHALL NOT claim a card whose `run` is not `null`, whether that ru
 - **GIVEN** board `build` was created with `W` without its `outcomes` block, so a card whose run fails stays in `work`; the dispatcher is running and `S` exits 3
 - **WHEN** card `<id>` is moved to `work`, its run ends `failed`, and 6 seconds pass
 - **THEN** the card has exactly one run and `S` has been started exactly once
+
+#### Scenario: Its own finished run is skipped once
+- **GIVEN** board `build` was created with `W` without its `outcomes` block, the dispatcher is running and `S` reports `done`
+- **WHEN** card `<id>` is moved to `work` and 7 seconds pass, covering at least three sweeps
+- **THEN** the card is still in `work` with exactly one run, and the log has exactly one `card.skipped` line for `<id>`, with `lane_revision` 2 and `reason` `"has-run"`
 
 #### Scenario: A new visit to the lane is a new attempt
 - **GIVEN** the dispatcher is running, `S` reports `failed`, and card `<id>`, moved to `work`, had run `r1`, which ended `failed`, and was then moved to `broken`
@@ -181,7 +186,7 @@ When several cards may be claimed at once, the dispatcher SHALL take them by boa
 - **THEN** only the card with the lowest number has a run
 
 ### Requirement: Skills
-A lane's skill SHALL be the file `<skills_dir>/<skill>.md`, read for each claim. A skill name that is not a safe file name (letters, digits, `.`, `_` and `-`, not starting with `.`, not holding `..`), or a file that is missing, not a regular file, unreadable or larger than 1,048,576 bytes, SHALL count as missing.
+A lane's skill SHALL be the file `<skills_dir>/<skill>.md`, read for each claim. A skill name that is not a safe file name (ASCII letters and digits, `.`, `_` and `-` only, not starting with `.`, not holding `..`), or a file that is missing, not a regular file, unreadable or larger than 1,048,576 bytes, SHALL count as missing.
 
 #### Scenario: A missing skill is not claimed
 - **GIVEN** `F/skills/do-work.md` does not exist and the dispatcher is running
@@ -190,6 +195,11 @@ A lane's skill SHALL be the file `<skills_dir>/<skill>.md`, read for each claim.
 
 #### Scenario: A skill name that leaves the folder
 - **GIVEN** the workflow of `build` is `W` in which the lane `work` has the skill `../dispatcher`, and the dispatcher is running
+- **WHEN** card `<id>` is moved to `work` and 5 seconds pass
+- **THEN** the card has no runs and the log has a `card.skipped` line for `<id>` with `reason` `"skill-missing"`
+
+#### Scenario: A skill name with a letter outside ASCII
+- **GIVEN** the workflow of `build` is `W` in which the lane `work` has the skill `d` U+00F6 `-work`, a file of that name and `.md` exists in `F/skills`, and the dispatcher is running
 - **WHEN** card `<id>` is moved to `work` and 5 seconds pass
 - **THEN** the card has no runs and the log has a `card.skipped` line for `<id>` with `reason` `"skill-missing"`
 
@@ -202,7 +212,7 @@ A card not claimed because its skill is missing SHALL be claimed by a later swee
 - **THEN** within 3 seconds the card has a run `r1` with `skill` `null`, and `S` has been started
 
 ### Requirement: Its own runs that it does not hold
-At every sweep, the dispatcher SHALL report `failed` every run that a card on any board the server lists shows as its `run`, open, with `claimed_by` its actor, and not held, with a note saying it restarted (at the start-up sweep) or lost track of the run (later). It SHALL NOT report, end or move another claimer's run.
+At every sweep, the dispatcher SHALL report `failed` every run that a card on any board the server lists shows as its `run`, open, with `claimed_by` its actor, and not held, with a note saying it restarted (at the start-up sweep) or lost track of the run (later), except a run of a visit whose claim it gave up ("A claim given up is made again"). It SHALL NOT report, end or move another claimer's run.
 
 #### Scenario: Restart clears its own open run
 - **GIVEN** card `<id>` is in `work` with run `r1` claimed through the API by `dispatcher`, and card `<c>` is in `work` with run `r1` claimed through the API by `dispatcher-2`
@@ -216,12 +226,25 @@ At every sweep, the dispatcher SHALL report `failed` every run that a card on an
 - **THEN** that run has `state` `"failed"` and `ended_by` `"dispatcher"`
 
 ### Requirement: A claim without an answer
-When a claim gets no answer (no connection, no answer within `request_timeout`, or a 5xx), the dispatcher SHALL send the same claim once more after `retry_initial` seconds. A 409 `run-exists` whose `run` has `claimed_by` its actor and `state` `claimed` SHALL be taken as its own claim, logged as `run.claimed` with `adopted` `true`.
+When a claim meets passing trouble (no connection, no answer within `request_timeout`, a 5xx, or an answer that is not JSON), the dispatcher SHALL send the same claim once more after `retry_initial` seconds. A 409 `run-exists` to any claim, whose `run` has `claimed_by` its actor, `state` `claimed` and `started` `null`, SHALL be taken as its own claim, logged as `run.claimed` with `adopted` `true`.
 
 #### Scenario: The claim's answer is lost
 - **GIVEN** the dispatcher runs through a relay that forwards the first claim to the server and then closes the dispatcher's connection without passing on the answer, and passes every later request and answer, and `S` reports `done`
 - **WHEN** card `<id>` is moved to `work` and 5 seconds pass
 - **THEN** the relay has seen exactly two claim requests for `<id>`, the card has exactly one run, `r1`, with `state` `"done"`, `S` has been started exactly once, the card is in `review`, and the log has a `run.claimed` line for `<id>` with `adopted` `true`
+
+### Requirement: A claim given up is made again
+When a claim and its retry both meet passing trouble, the dispatcher SHALL give the claim up for that sweep, log one `claim.given-up` line at `warn` (`lane`, `lane_revision`) for that visit, and MAY claim the card again at a later sweep, with one attempt and its retry per sweep. Its own `claimed` run of that visit found meanwhile SHALL be adopted as in "A claim without an answer", not reported as lost.
+
+#### Scenario: Two claims answered 503, the next sweep's claim succeeds
+- **GIVEN** the dispatcher runs through a relay that answers the first two claim requests for `<id>` itself with 503, without passing them on, and passes every later request
+- **WHEN** card `<id>` is moved to `work` and `sweep_interval` plus 3 seconds pass
+- **THEN** the relay has seen exactly three claim requests for `<id>`, the card has exactly one run, `r1`, claimed by `dispatcher`, `S` has been started exactly once, and the log has exactly one `claim.given-up` line for `<id>`, with `lane_revision` 2, and a `run.claimed` line for `<id>` with `adopted` `false`
+
+#### Scenario: A given-up claim the server did record is adopted
+- **GIVEN** the dispatcher runs through a relay that passes the first two claim requests for `<id>` to the server but closes the dispatcher's connection without passing on either answer, and passes every later request and answer, and `S` reports `done`
+- **WHEN** card `<id>` is moved to `work` and `sweep_interval` plus 3 seconds pass
+- **THEN** the card has exactly one run, `r1`, with `state` `"done"`, no note that contains `lost track`, `S` has been started exactly once, the card is in `review`, and the log has one `claim.given-up` line and a `run.claimed` line for `<id>` with `adopted` `true`
 
 ### Requirement: A deleted board is dropped
 On a `board.deleted` event for a board it serves, the dispatcher SHALL drop that board: no more sweeps of it and nothing more claimed on it, with one `board.dropped` line. It SHALL NOT count this as a lost stream or an error, and SHALL keep running.

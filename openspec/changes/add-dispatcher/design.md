@@ -10,7 +10,8 @@ See `proposal.md` for why and what, and the seven specs for behaviour. This is a
   - the stream `GET /api/v1/events/stream` with `card.moved`, `card.updated`, `workflow.replaced`, `run.changed`, `board.deleted` and `stream.ping`;
   - identity: `GET /api/v1/whoami`, `Authorization: Bearer` on writes, and the client's `KABAN_URL`, `KABAN_BOARD`, `KABAN_ACTOR` and `KABAN_TOKEN`.
 - **It does not use** `GET .../cards/<id>/runs` or `GET .../boards/<b>/open-runs`: the card lists carry everything a sweep needs.
-- **The command-line client** `kaban` is what an agent inside a harness uses (`kaban card show`, `kaban run report`). It refuses to run when both `KABAN_TOKEN` and `KABAN_TOKEN_FILE` are set, so the command's environment must be clean of inherited `KABAN_` settings.
+- **The command-line client** `kaban` is what an agent inside a harness uses (`kaban card show`, `kaban run report`). It refuses to run when both `KABAN_TOKEN` and `KABAN_TOKEN_FILE` are set, so the command's environment must be clean of inherited `KABAN_` settings; the command gets a minimal environment (decision 1).
+- **The server's amended contract** also says: a run can end `failed` with `end_reason` `card-moved` while the card stays in its lane (the move's card write failed); a workflow replacement can turn an agent lane into another kind while a run is open (the run stays open and reportable, and the lane then names no outcomes); `whoami` answers 503 while the server's tokens file is unusable; the stream carries `card.commented` and `stream.ping`; a stale `lane_revision` on a move answers 409 `{"error", "card"}` without `reason`, while a move refused by the runs file answers 409 with `reason` `file-changed`; the server takes a lock in its own data directory (no effect here).
 - **AGENTS.md:** the configuration, command line, environment given to a command, log format and exit statuses stay free of anything Python-specific; checks live in `kaban-checks` and are never shown to the builder.
 - **The stack** is Python 3.14 with `uv`, as for the Kaban server and client, with the same quality gates.
 
@@ -27,7 +28,8 @@ See `proposal.md` for why and what, and the seven specs for behaviour. This is a
 **Non-Goals:**
 
 - Any model, judge, scheduling policy beyond oldest first, retries, budgets, sandboxes, remote set-up, more adapters, parallel attempts in one lane, watchers for `waiting` lanes, a background service (proposal, Impact).
-- Owning a command across a dispatcher crash (decision 7).
+- Owning a command across a dispatcher crash, beyond ending it at the next start (decision 7).
+- Protecting anything from the command: it runs as the dispatcher's user (decision 17).
 - Hot reload of the configuration.
 - Cleaning up run folders.
 
@@ -44,9 +46,9 @@ These are the contract; a rewrite must keep them.
 | Status | Meaning |
 | --- | --- |
 | 0 | clean stop (every run held was reported or had ended); clean `--check`; `--help`, `--version` |
-| 1 | stopped with at least one run left unreported, or an internal error (decision 12) |
+| 1 | stopped with at least one run left unreported at the stop deadline, or an internal error outside a held run (decision 12); a refused report (403, 404) does not count |
 | 2 | usage error |
-| 3 | configuration error, including a token whose actor is not `actor` |
+| 3 | configuration error, including a token whose actor is not `actor`, a configuration or token file the group or others may read or write, and a state directory locked by another dispatcher |
 | 4 | server not reached at start (or by `--check`) |
 | 5 | token refused (401), at start or later; it wins over 1 |
 | 6 | `--check` found a problem on the server's side |
@@ -56,13 +58,13 @@ These are the contract; a rewrite must keep them.
 ```toml
 actor = "dispatcher"            # required
 boards = ["factory"]            # optional; left out: every board
-state_dir = "state"             # run folders; created with mode 0700
+state_dir = "state"             # run folders and the file `lock`; created with mode 0700
 skills_dir = "skills"           # must exist; skill <name> is <skills_dir>/<name>.md
 max_runs = 4                    # 1..64, runs in progress in all
 log_file = "dispatcher.log"     # optional; lines appended
 
 [server]
-url = "http://127.0.0.1:4100"   # http(s)://host[:port][/]
+url = "http://127.0.0.1:4100"   # http(s)://host[:port][/]; with a token, http:// only to 127.0.0.1 or localhost
 token_file = "dispatcher.token" # optional; needed with identity on
 
 [timing]                        # seconds; integer or decimal
@@ -85,11 +87,14 @@ timeout = 3600                  # 0.1..604800
 max_parallel = 1                # 1..64
 output_limit = 1048576          # bytes, 1024..1073741824
 env = { HARNESS_MODE = "plan" } # optional; names not starting with KABAN_
+inherit_env = ["SSH_AUTH_SOCK"] # optional; names passed on from the dispatcher's environment, not KABAN_*
 ```
+
+The configuration file and every token file must have no group or other permission bits for reading or writing (configuration error naming the file). A `url` of `http://` with a token file named may only name `127.0.0.1` or `localhost` (not `[::1]`), the Kaban client's rule (`cli-basics`, "No token in clear text to another host"); `http://localhost` then connects to `127.0.0.1` only. `https://` is not limited.
 
 Placeholders: `{board}`, `{card}`, `{run}`, `{lane}`, `{run_dir}`, `{skill_file}`, `{{`, `}}`.
 
-**Environment of a command:** the dispatcher's environment without `KABAN_*`, then `env`, then:
+**Environment of a command:** only `PATH`, `HOME`, `USER`, `LOGNAME`, `SHELL`, `LANG`, every `LC_*`, `TMPDIR` and `TERM` from the dispatcher's environment where set; then each `inherit_env` name the dispatcher's environment sets; then `env`; then:
 
 | Variable | Value |
 | --- | --- |
@@ -103,9 +108,11 @@ Placeholders: `{board}`, `{card}`, `{run}`, `{lane}`, `{run_dir}`, `{skill_file}
 | `KABAN_RUN_DIR` | absolute path of the run folder |
 | `KABAN_BUDGET_USD` | the card's `ai_budget_usd` as a decimal; unset when none |
 
-**Run folder:** `<state_dir>/runs/<board>/<card>/<run>-<claimed>/` (`<claimed>` as `20261128T100000Z`), mode 0700, holding `run.json`, `card.json`, `skill.md` and `output.log` (mode 0600). Standard input is empty; standard output and standard error go together to `output.log`, capped at `output_limit`, then `[kaban-dispatcher: output truncated at <limit> bytes]`.
+**Run folder:** `<state_dir>/runs/<board>/<card>/<run>-<claimed>/` (`<claimed>` as `20261128T100000Z`), mode 0700, holding `run.json`, `card.json`, `skill.md` and `output.log` (mode 0600). After the start, `process.json` (mode 0600) holds `{"pgid": <n>, "start_time": <text>}`, the start time as the operating system reports it (on macOS and Linux, `ps -o lstart= -p <pid>` gives such a text; a rewrite may use any source whose text is stable for one process), compared only for equality. Standard input is empty; standard output and standard error go together to `output.log`, capped at `output_limit`, then a line feed when the kept bytes do not end with one, `[kaban-dispatcher: output truncated at <limit> bytes]` and a line feed.
 
-**Log:** JSON Lines on standard error, also appended to `log_file`. Common keys `at`, `level`, `event`, `board`, `card`, `run`, `message`; events and their extra keys:
+**Lock:** `<state_dir>/lock`, an exclusive advisory lock (`flock` with `LOCK_EX | LOCK_NB`) taken after the configuration is valid and before the started line, held until exit; held by another process: `config.invalid` with `key` `state_dir`, exit 3. `--check` takes none.
+
+**Log:** JSON Lines on standard error, also appended to `log_file` (in `--check` too, creating the file but no folder). Every character outside U+0020 to U+007E is written as a `\u` escape (`ensure_ascii`), so a line holds only printable ASCII. Nothing else is ever written on standard error. The first failed write to `log_file` writes one `log.file-failed` line on standard error and the file is not tried again. Common keys `at`, `level`, `event`, `board`, `card`, `run`, `message`; events and their extra keys:
 
 | Event | Level | Extra keys |
 | --- | --- | --- |
@@ -113,6 +120,7 @@ Placeholders: `{board}`, `{card}`, `{run}`, `{lane}`, `{run_dir}`, `{skill_file}
 | `dispatcher.stopping` | info, error for `internal-error` | `reason` (`signal`, `token-refused`, `internal-error`), `signal` |
 | `dispatcher.stopped` | info | `exit_status` |
 | `usage.error`, `config.invalid` | error | `config.invalid`: `key` |
+| `log.file-failed` | error | `path` |
 | `server.reachable` | info | |
 | `request.failed` | warn | `method`, `path`, `status`, `retry_in` |
 | `token.refused` | error | `method`, `path` |
@@ -126,23 +134,26 @@ Placeholders: `{board}`, `{card}`, `{run}`, `{lane}`, `{run_dir}`, `{skill_file}
 | `card.skipped` | info | `lane`, `lane_revision`, `runner`, `skill`, `reason` (`has-run`, `blocked`, `no-slot`, `skill-missing`) |
 | `run.claimed` | info | `lane`, `lane_revision`, `runner`, `skill`, `reporter`, `adopted` |
 | `claim.refused` | info for 409, else warn | `lane`, `lane_revision`, `status`, `reason` |
+| `claim.given-up` | warn | `lane`, `lane_revision` |
 | `command.started` | info | `pid`, `command`, `workdir`, `run_dir` |
 | `command.start-failed` | error | |
 | `run.running` | info | |
-| `command.stopping` | info | `reason` (`timeout`, `run-ended`, `dispatcher-stopping`) |
+| `command.stopping` | info | `reason` (`timeout`, `run-ended`, `dispatcher-stopping`, `restarted`), `pid` |
 | `command.killed` | warn | |
+| `command.group-ended` | info | `pid` |
 | `output.truncated` | info | `limit` |
 | `command.ended` | info | `exit_status`, `signal`, `seconds` |
 | `run.ended` | info | `state`, `end_reason`, `ended_by` |
-| `run.reported` | info | `state`, `reason` (`no-outcome`, `signal`, `timeout`, `start-failed`, `stopped`, `restarted`, `lost`) |
+| `run.reported` | info | `state`, `reason` (`no-outcome`, `signal`, `timeout`, `start-failed`, `stopped`, `restarted`, `lost`, `internal-error`) |
+| `run.internal-error` | error | `error_type`, `error` |
 | `report.refused` | info for `run-ended`, else warn | `status`, `reason` |
 | `run.unreported` | error | |
 | `card.moved` | info | `outcome`, `from`, `to` |
 | `move.skipped` | info | `outcome`, `reason` (`no-target`, `card-moved`, `card-elsewhere`, `board-deleted`) |
-| `move.refused` | warn | `outcome`, `to`, `status` |
+| `move.refused` | warn | `outcome`, `to`, `status`, `reason` (the server's, or `null`) |
 | `check.ok`, `check.problem` (error), `check.note` | | `subject`, `lane`, `profile`, `reason` (problem: `not-dispatcher`, `skill-missing`; note: `profile-unused`, `board-missing`) |
 
-`message` is free text. Any `kaban_` plus 64 hexadecimal characters in a line is written `kaban_[hidden]`.
+`message` is free text. Any `kaban_` plus 64 hexadecimal characters in a line is written `kaban_[hidden]`. In `settings`, token files are paths and every value of a profile's `env` is `"***"`.
 
 **Notes** (all start with `kaban-dispatcher: `):
 
@@ -155,10 +166,11 @@ Placeholders: `{board}`, `{card}`, `{run}`, `{lane}`, `{run_dir}`, `{skill_file}
 | stop | `kaban-dispatcher: the dispatcher stopped while the command was running.` |
 | restart | `kaban-dispatcher: the dispatcher restarted; this run's command is no longer watched.` |
 | lost | `kaban-dispatcher: the dispatcher lost track of this run.` |
+| internal error | `kaban-dispatcher: the dispatcher had an internal error while handling this run.` |
 
 The `<short reason>` is the operating system's error text, at most 200 code points, with the token filter applied.
 
-**Identity check:** `GET /api/v1/whoami`, with the token when one is configured. 401: exit 5. `{"identity": false}`: passes (a configured token is then simply unused). `{"identity": true, "actor": a}` with `a` not the configured `actor`: `config.invalid` with `key` `actor`, naming both names, exit 3. Any other answer is passing trouble, retried within `start_timeout`, then exit 4. `--check` makes the same request, so it sends no write at all.
+**Identity check:** `GET /api/v1/whoami`, with the token when one is configured. 401: exit 5. `{"identity": false}`: passes (a configured token is then simply unused). `{"identity": true, "actor": a}` with `a` not the configured `actor`: `config.invalid` with `key` `actor`, naming both names, exit 3. Any other answer (a 503 while the server's tokens file is unusable included) is passing trouble, retried within `start_timeout`, then exit 4. A 401 here ends the start with `token.refused` and exit 5 without a `dispatcher.stopping` line, since nothing has started yet. `--check` makes the same request, so it sends no write at all.
 
 A rewrite may change freely: `message` texts, the order of keys in a line, the module layout, how concurrency is done, and how output capping is done, as long as the stated bounds hold.
 
@@ -225,7 +237,7 @@ Rejected: an `asyncio` HTTP client written by hand on `asyncio.open_connection` 
 
 - One `GET /api/v1/events/stream` without filter and without `Authorization`.
 - The socket time limit of that connection is `stream_silence`. Any bytes (an event, a ping, a comment) reset it, so a read that times out means silence: `stream.lost` with `reason` `silent`. A clean end is `closed`; anything else is `error`.
-- The parser is a minimal server-sent events reader: `event:`, `data:` (joined with line feeds), `id:`, comment lines ignored, a blank line ends a message. Messages of type `stream.ping` and unknown types are dropped after resetting the silence clock; `card.moved`, `card.updated`, `workflow.replaced`, `run.changed` and `board.deleted` go to the dispatcher.
+- The parser is a minimal server-sent events reader: `event:`, `data:` (joined with line feeds), `id:`, comment lines ignored, a blank line ends a message. Messages of type `stream.ping`, `card.commented` and unknown types are dropped silently, with no log line, after resetting the silence clock; `card.moved`, `card.updated`, `workflow.replaced`, `run.changed` and `board.deleted` go to the dispatcher.
 - The stream is never filtered, so the end of a board-filtered stream after `board.deleted` never happens here: the unfiltered stream stays open across deletes, and nothing more is needed.
 - On loss, the thread ends; the loop waits the retry delay, starts a new thread, and on `stream.connected` asks for a sweep with `trigger` `reconnect` (the first connection asks for `start`).
 - There is no `Last-Event-ID` replay, because the server has none; the sweep covers the gap.
@@ -236,7 +248,8 @@ Rejected: an `asyncio` HTTP client written by hand on `asyncio.open_connection` 
 
 **On the dispatcher's side, as defence,** three in-memory sets:
 
-- `attempted` `(board, card, lane_revision)`: added before a claim is sent, never removed. A key in it is not claimed again in this process, except for the one retry after a claim without an answer and for claims refused as `blocked` (the dispatcher's view of dependencies may lag the server's).
+- `attempted` `(board, card, lane_revision)`: added before a claim is sent, never removed. A key in it is not claimed again in this process, except for the one retry after a claim without an answer, for claims given up (below) and for claims refused as `blocked` (the dispatcher's view of dependencies may lag the server's).
+- `given_up` `(board, card, lane_revision)`: a claim whose attempt and retry both met passing trouble. Such a key may be claimed again at a later sweep (one attempt and one retry per sweep), and the lost-run rule skips its run.
 - `claiming` `(board, card)`: while a claim request is in flight. The lost-run rule skips such cards, so a run whose claim answer has not arrived yet is not reported as lost.
 - `held` `(board, card, run)`: runs this process holds, from the claim's 201 (or adoption) until its outcome is handled.
 
@@ -256,9 +269,9 @@ An event (`card.moved` into a served lane, `card.updated` with `depends_on`) rea
 
 `card.skipped` and `claim.refused` lines are kept in a set `(board, card, lane_revision, reason)` so each is written once.
 
-**A claim without an answer** is sent once more after `retry_initial`. A 409 `run-exists` whose `run` has `claimed_by` the actor and `state` `claimed` is adopted: the run is then read with `GET .../runs/<run>` for `run.json`, and the held run starts as after a 201. A second unanswered claim is given up; if the server did record it, the lost-run rule reports it at the next sweep.
+**A claim without an answer** (passing trouble) is sent once more after `retry_initial`. A 409 `run-exists`, to any attempt, whose `run` has `claimed_by` the actor, `state` `claimed` and `started` `null` is adopted: the run is then read with `GET .../runs/<run>` for `run.json`, and the held run starts as after a 201. A second claim meeting passing trouble is given up for that sweep: one `claim.given-up` line per visit, the key goes to `given_up`, and a later sweep claims again; if the server did record a claim, that later claim's `run-exists` adopts it (the lost-run rule does not report a run whose key is in `given_up`).
 
-**Lost runs.** At every sweep, for every board the server lists (served or not), the card list is read; each card whose `run` is open, has `claimed_by` the actor, is not in `held` and is not in `claiming`, has that run reported `failed` (`restarted` during the start-up sweep, `lost` later), which then goes through the outcome move like any other. An open run is always the current visit's, because a move out of the lane ends it, so the card lists show every open run.
+**Lost runs.** At every sweep, for every board the server lists (served or not), the card list is read; each card whose `run` is open, has `claimed_by` the actor, is not in `held` and is not in `claiming`, has that run reported `failed` (`restarted` during the start-up sweep, `lost` later), which then goes through the outcome move like any other. Skipped: runs in `given_up` (see above) and runs whose report was refused with 403 or 404 (decision 10). At the start-up sweep, a `restarted` run whose folder holds `process.json` first has its leftover command ended (decision 7). An open run is always the current visit's, because a move out of the lane ends it, so the card lists show every open run.
 
 ### 6. The life of a held run
 
@@ -267,33 +280,39 @@ One task per held run:
 1. **Prepare:** read the card with its body (`GET .../cards/<id>`, retried on passing trouble), and write the run folder (`run.json` from the claim's answer, `card.json` from that read, `skill.md` from the skill read before the claim).
 2. **Start** through the adapter. `StartFailed`: report `failed` (`start-failed`), go to 6.
 3. **Mark running:** report `running`, retried on passing trouble in the background; a 409 `run-ended` sets the run-ended flag.
-4. **Watch** for the first of: the command's exit; the time limit (`timeout` from the start); the run-ended flag (set by a `run.changed` event for this run with an ended state, by a sweep whose card list shows this run ended or the card's `run` no longer this one, or by step 3); the stop flag.
+4. **Watch** for the first of: the command's exit; the time limit (`timeout` from the moment the dispatcher started the process); the run-ended flag (set by a `run.changed` event for this run with an ended state, by a sweep whose card list shows this run ended or the card's `run` no longer this one, or by step 3); the stop flag.
    - time limit: `command.stopping` `timeout`, then end the command (decision 7);
    - run ended: wait up to `exit_grace` for the exit, then `command.stopping` `run-ended` and end the command;
    - stop: `command.stopping` `dispatcher-stopping`, end the command.
 5. **Read the run** (retried on passing trouble). If it is still open, report `failed` with the note for the cause (exit status, signal, time limit, stop). A 409 `run-ended` means someone ended it meanwhile: read it again.
-6. **Outcome move** (decision 8), then remove from `held`, free the slot, and ask for a sweep with `trigger` `slot-free`.
+6. **Outcome move** (decision 8), then add the run to `caught_up` (so a later sweep logs `has-run` for its card and makes no second move), remove it from `held`, free the slot, and ask for a sweep with `trigger` `slot-free`.
+
+An unexpected exception anywhere in a held run's task is caught in that task: one `run.internal-error` line (`error_type`, `error`), the command, if started, ended as on a stop, the run reported `failed` with the internal-error note (and its `failed` move), and the slot freed. The program carries on.
 
 ### 7. Processes
 
 - Started with `asyncio.create_subprocess_exec(*argv, cwd=..., env=..., stdin=DEVNULL, stdout=PIPE, stderr=STDOUT, start_new_session=True)`. A new session makes the command the leader of a new process group whose id is its pid. No shell is ever involved.
 - The program is looked up with the command's own `PATH` at start-up (configuration error when missing) and again by the operating system at each start (`StartFailed` when it has gone).
 - **Ending:** `os.killpg(pgid, SIGTERM)`; poll `os.killpg(pgid, 0)` every 50 ms for `kill_grace` seconds; if the group still exists, `os.killpg(pgid, SIGKILL)` and `command.killed`. The command's own exit is still awaited, so no zombie is left. Grandchildren that start their own session leave the group and are not reached; this is stated in the README.
+- **Leftovers:** when the command's first process exits and `os.killpg(pgid, 0)` still finds its group, the group is ended the same way and one `command.group-ended` line is logged; the outcome is handled once the group is gone.
+- **Environment:** built from the short list of decision 1, never from a copy of the whole environment, so a secret in the dispatcher's environment does not reach the command unless a profile names it in `inherit_env`.
 - **Output:** one reader task copies the pipe to `output.log` in chunks of 64 KiB, counting bytes; once at the limit it writes the truncation line once and keeps reading and dropping, so the command never blocks on a full pipe. The reader ends at end of file, which comes when every process holding the pipe has exited.
 - **Exit info:** a negative return code is a signal, named with `signal.Signals(n).name`.
-- **A dispatcher crash** (killed with `SIGKILL`) leaves its commands running, since they are in their own sessions. The next start reports their runs `failed` (`restarted`), and a late report from such a command is then refused by the server (`run-ended`). Killing the old process groups at restart was rejected: process ids are reused, and the dispatcher cannot tell an old command from an unrelated process with the same id without platform-specific checks.
+- **A dispatcher crash** (killed with `SIGKILL`) leaves its commands running, since they are in their own sessions. At the next start, the start-up sweep finds each of its own open runs; when the run folder holds `process.json` and a process with that `pgid` is alive with a start time equal to `start_time`, the group is ended (`command.stopping` `restarted`, `SIGTERM`, `kill_grace`, `SIGKILL`) before the run is reported `failed` (`restarted`). The start time is what answers a reused process id: an unrelated process that got the same id has another start time and is left alone, as is a run with no record. The lock on `state_dir` (decision 1) keeps a second dispatcher from doing this to a live one's commands.
 
 ### 8. Outcomes and moves
 
 For a run that has ended:
 
-1. `end_reason` `card-moved`: `move.skipped` `card-moved`.
+1. `end_reason` `card-moved`: `move.skipped` `card-moved`. This includes a card left in its lane because the move that ended its run failed to write the card.
 2. Read the workflow. Target is `outcomes[run.lane][run.state]`. None: `move.skipped` `no-target`.
-3. `POST .../move` with `{"lane": target, "actor": actor, "lane_revision": run.lane_revision}`, once. 200: `card.moved`. 409: the card has left that visit, `move.skipped` `card-elsewhere`. Any other refusal: `move.refused`. Passing trouble: retried with the delays.
+3. `POST .../move` with `{"lane": target, "actor": actor, "lane_revision": run.lane_revision}`, once. 200: `card.moved`. 409 whose body holds `card` (the server's answer for a stale `lane_revision`; also `reason` `lane-revision`, should the server add one): the card has left that visit, `move.skipped` `card-elsewhere`. Any other 409 (no transition matches, `file-changed`) and any other refusal: `move.refused` at `warn` with `status`, `reason` or `null`, and the server's `error` in `message`; the card is left where it is. Passing trouble: retried with the delays.
+
+A lane that a replaced workflow made into another kind names no outcomes, so its run's outcome gets `move.skipped` `no-target`; the held run is otherwise watched and reported as usual.
 
 No card read and no `revision` are needed: the `lane_revision` condition is exactly "only if the card is still on this visit", and edits or comments in between do not matter.
 
-**Catch-up:** a sweep that finds, in a served lane, a card whose `run` has `claimed_by` the actor, an ended `state`, is not held and is not yet in the `caught_up` set, adds it there and runs steps 2 and 3 with the run's `lane` and the card's `lane_revision`. Such a run was always ended by a report, since a move out of the lane would have made the card's `run` `null`. A run reported `failed` by the lost-run rule goes the same way at once.
+**Catch-up:** a sweep that finds, in a served lane, a card whose `run` has `claimed_by` the actor, an ended `state`, is not held and is not yet in the `caught_up` set, adds it there, reads the run (`GET .../runs/<run>`, since the card's summary has no `end_reason`) and runs steps 1 to 3 with the run's `lane` and the card's `lane_revision`. A run ended `card-moved` can be found here, when the move's card write failed and the card stayed. A run reported `failed` by the lost-run rule goes the same way at once. A card whose run is in `caught_up` gets one `card.skipped` `has-run` line.
 
 ### 8a. Deleted boards
 
@@ -317,19 +336,23 @@ Development only, as in the Kaban server and client: `ruff`, `mypy`, `pytest`, a
 
 ### 10. Retry delays
 
-`Backoff(initial, maximum)`: `initial`, then double, at most `maximum`; `reset()` after a success. One `Backoff` per thing retried (the stream; each held run's report or read; each outcome move), so one failing request never slows another. Retried: the stream, `running` and `failed` reports, the card read after a claim, the read of a run after its command ended, and an outcome move's workflow read and move. Not retried: claims (one retry after no answer, decision 5), sweeps (the next trigger runs a new one), and every 4xx answer other than 401.
+`Backoff(initial, maximum)`: `initial`, then double, at most `maximum`; `reset()` after a success. One `Backoff` per thing retried (the stream; each held run's report or read; each outcome move), so one failing request never slows another. Retried: the stream, `running` and `failed` reports, the card read after a claim, the read of a run after its command ended, and an outcome move's workflow read and move. Not retried: claims (one retry after no answer per sweep, decision 5), sweeps (the next trigger runs a new one), and every 4xx answer to a claim, report or move other than 401.
+
+**Reads:** only a 404 for a board means it is gone (decision 8a). Any other 4xx (not 401) to a read is passing trouble: `request.failed`, and the read is made again by the retry or the next sweep.
+
+**A refused report** (403 or 404) gets one `report.refused` line at `warn`, is not sent again, and its run is put in a set the lost-run rule skips, so it is never reported again in this life; the card stays. It does not change the exit status of a later clean stop: `run.unreported` and status 1 are only for a run left unreported at the stop deadline.
 
 A 401 on any request sets the stop flag with `reason` `token-refused` and the final status 5.
 
 ### 11. Start, stop and check
 
-- **Start:** decisions in the order of the `dispatcher-command` spec. `state_dir` is created after the configuration is valid and before the started line.
+- **Start:** decisions in the order of the `dispatcher-command` spec. `state_dir` is created after the configuration is valid, then the lock is taken, then the started line.
 - **Stop:** `SIGTERM` and `SIGINT` handlers set the stop flag (`loop.add_signal_handler`). The stop deadline is `stop_timeout` from the first signal; held runs end their commands, report and move as in decision 6; a task still not done at the deadline is cancelled and logged `run.unreported`. A second signal calls `kill()` on every handle at once.
-- **`--check`:** the configuration, one `GET /api/v1/boards` (exit 4 on failure), `GET /api/v1/whoami` (exit 5 on 401, 3 for another actor), then for each served board its workflow: a `check.note` `board-missing` for a named board the server does not list (not a problem: it is served once it exists), `not-dispatcher` for a board with a served lane where the actor is not listed, `skill-missing` for each served lane whose skill cannot be read, `profile-unused` for a profile no served lane names. It sends no `POST` and writes nothing on disk.
+- **`--check`:** the configuration, one `GET /api/v1/boards` (exit 4 on failure), `GET /api/v1/whoami` (exit 5 on 401, 3 for another actor), then for each served board its workflow: a `check.note` `board-missing` for a named board the server does not list (not a problem: it is served once it exists), `not-dispatcher` for a board with a served lane where the actor is not listed, `skill-missing` for each served lane whose skill cannot be read, `profile-unused` for a profile no served lane names. It sends no `POST`, takes no lock and creates no folder; its only write on disk is appending to `log_file` when set (creating the file).
 
 ### 12. Internal errors
 
-The top-level handler catches any unexpected exception in the loop, logs `dispatcher.stopping` with `reason` `internal-error` at `error`, runs the stop sequence, and exits 1. A crash that leaves commands running unreported is thereby limited to the process being killed from outside, which decision 7 covers.
+Two levels. An unexpected exception inside a held run's task is contained there (decision 6): `run.internal-error`, the command ended, the run reported `failed` with the internal-error note; the program carries on. Any other unexpected exception reaches the top-level handler, which logs `dispatcher.stopping` with `reason` `internal-error` at `error`, runs the stop sequence, and exits 1. Both write only JSON lines: no traceback or other text reaches standard error or `log_file`. A crash that leaves commands running unreported is thereby limited to the process being killed from outside, which decision 7 covers at the next start. Neither has a scenario a checker can produce from outside.
 
 ### 13. The builder's own tests
 
@@ -385,10 +408,20 @@ env = { AGENT_MODEL = "a-model-name" }
 
 with a skill file that tells the agent to read the card with `kaban card show "$KABAN_CARD" --json`, write results as comments, and finish with `kaban run report "$KABAN_CARD" "$KABAN_RUN" done --note ...`. The program and option names are placeholders for whichever harness the owner sets up.
 
+### 17. The same-user limit
+
+The command runs as the user who runs the dispatcher. It can read whatever that user can: the configuration, the dispatcher's own token file and every profile's reporter token file. The reporter token therefore is not a security boundary: it keeps an honest agent's reports apart from the dispatcher's, not a hostile agent from the dispatcher's identity. This change narrows what leaks by accident and stops there:
+
+- the configuration and token files must not be readable or writable by group or others (refused at start);
+- the command gets a minimal environment, so secrets in the dispatcher's environment do not reach it unless named in `inherit_env`;
+- the `settings` of the started line hold no token and no `env` value.
+
+The README says so in plain words, and that an agent that is not trusted must run in a sandbox or as another user, which this version does not provide (a later adapter). Rejected: running each command as another user (needs privileges and set-up outside this change); filtering the run folder or the output file (fragile, and the files the command could read are the issue, not those it writes).
+
 ## Risks / Trade-offs
 
 1. [Two dispatchers sharing one actor name would report each other's runs `failed` as lost] → each dispatcher needs its own actor (proposal, assumption 34), stated in the README and the configuration's comment. A run carries only `claimed_by`, so nothing on the server can tell them apart.
-2. [A dispatcher killed from outside leaves its commands running] → its runs are reported `failed` at the next start and the server refuses later reports on them; the owner may still have to end an orphaned process by hand. Decision 7 says why it does not kill by pid.
+2. [A dispatcher killed from outside leaves its commands running until it is started again] → the next start ends each command whose process group id and start time match its record, then reports its run `failed` (decision 7). Without a next start, or for a grandchild in its own session, the owner may still have to end a process by hand.
 3. [Grandchildren that start their own session escape `killpg`] → stated in the README; a container adapter later can contain them.
 4. [A server without `GET /api/v1/whoami` (the amended `add-runs` not deployed)] → the start ends with status 4 and a `request.failed` line naming that path, so the mismatch is visible at once.
 5. [Blocked is computed here as well as on the server] → the server's `blocked` refusal still guards; a disagreement only costs one refused claim and a `claim.refused` line.
