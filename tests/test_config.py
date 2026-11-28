@@ -1,0 +1,531 @@
+"""The configuration file: keys, defaults, ranges, key paths, paths and tokens."""
+
+import os
+import stat
+import sys
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from kaban_dispatcher.config import (
+    ConfigError,
+    load_config,
+    prepare_state_dir,
+    settings_json,
+)
+from tests.conftest import make_token, toml_text
+
+TIMING = {
+    "sweep_interval": (30, 0.1, 86_400),
+    "stream_silence": (15, 1, 3_600),
+    "request_timeout": (10, 0.1, 300),
+    "retry_initial": (1, 0.05, 60),
+    "retry_max": (30, 0.05, 3_600),
+    "start_timeout": (30, 0, 3_600),
+    "kill_grace": (10, 0.1, 600),
+    "exit_grace": (30, 0, 3_600),
+    "stop_timeout": (30, 1, 3_600),
+}
+
+
+def base(**top: Any) -> dict[str, Any]:
+    profile: dict[str, Any] = {
+        "command": [sys.executable, "{card}", "{run}"],
+        "reporter": "agent:stand-in",
+    }
+    data: dict[str, Any] = {"actor": "dispatcher", "profiles": {"stand-in": profile}}
+    data.update(top)
+    return data
+
+
+def write(folder: Path, data: dict[str, Any], name: str = "dispatcher.toml") -> Path:
+    (folder / "skills").mkdir(exist_ok=True)
+    path = folder / name
+    path.write_text(toml_text(data))
+    return path
+
+
+def refused(folder: Path, data: dict[str, Any] | str) -> ConfigError:
+    if isinstance(data, str):
+        (folder / "skills").mkdir(exist_ok=True)
+        path = folder / "dispatcher.toml"
+        path.write_text(data)
+    else:
+        path = write(folder, data)
+    with pytest.raises(ConfigError) as caught:
+        load_config(path)
+    return caught.value
+
+
+def profile_with(**keys: Any) -> dict[str, Any]:
+    data = base()
+    data["profiles"]["stand-in"].update(keys)
+    return data
+
+
+# -- the file -----------------------------------------------------------------
+
+
+def test_missing_file_names_its_path(tmp_path: Path) -> None:
+    with pytest.raises(ConfigError) as caught:
+        load_config(tmp_path / "missing.toml")
+    assert str(tmp_path / "missing.toml") in caught.value.message
+
+
+def test_invalid_toml_names_the_line(tmp_path: Path) -> None:
+    error = refused(tmp_path, 'actor = "a"\n# two\nactor = \n')
+    assert "line 3" in error.message
+    assert str(tmp_path / "dispatcher.toml") in error.message
+
+
+def test_not_utf8(tmp_path: Path) -> None:
+    path = tmp_path / "dispatcher.toml"
+    path.write_bytes(b'actor = "\xff"\n')
+    with pytest.raises(ConfigError) as caught:
+        load_config(path)
+    assert "UTF-8" in caught.value.message
+
+
+# -- top level, server, timing --------------------------------------------------
+
+
+def test_defaults(tmp_path: Path) -> None:
+    settings, secrets = load_config(write(tmp_path, base()))
+    assert settings.boards is None
+    assert settings.state_dir == tmp_path / "state"
+    assert settings.skills_dir == tmp_path / "skills"
+    assert settings.max_runs == 4
+    assert settings.log_file is None
+    assert settings.server.url == "http://127.0.0.1:4100"
+    assert settings.server.token_file is None
+    for name, (default, _low, _high) in TIMING.items():
+        assert getattr(settings.timing, name) == default
+    profile = settings.profiles["stand-in"]
+    assert (profile.timeout, profile.max_parallel, profile.output_limit) == (
+        3600,
+        1,
+        1_048_576,
+    )
+    assert profile.workdir is None and profile.reporter_token_file is None
+    assert dict(profile.env) == {}
+    assert secrets.dispatcher_token is None
+
+
+@pytest.mark.parametrize(
+    ("data", "key"),
+    [
+        ({"actor": None}, "actor"),
+        ({"actor": "dis\npatcher"}, "actor"),
+        ({"actor": " dispatcher"}, "actor"),
+        ({"actor": "x" * 101}, "actor"),
+        ({"actor": 7}, "actor"),
+        ({"max_runs": 0}, "max_runs"),
+        ({"max_runs": 65}, "max_runs"),
+        ({"max_runs": 2.0}, "max_runs"),
+        ({"max_runs": True}, "max_runs"),
+        ({"judge": "on"}, "judge"),
+        ({"boards": ["build", "Spare"]}, "boards[1]"),
+        ({"boards": ["build", "build"]}, "boards[1]"),
+        ({"boards": []}, "boards"),
+        ({"boards": "build"}, "boards"),
+        ({"state_dir": 3}, "state_dir"),
+        ({"skills_dir": ""}, "skills_dir"),
+        ({"log_file": False}, "log_file"),
+        ({"server": {"url": "http://127.0.0.1:4100/api/v1"}}, "server.url"),
+        ({"server": {"url": "http://127.0.0.1:4100?x=1"}}, "server.url"),
+        ({"server": {"url": "http://user@127.0.0.1:4100"}}, "server.url"),
+        ({"server": {"url": "ftp://127.0.0.1"}}, "server.url"),
+        ({"server": {"url": "http://127.0.0.1:99999"}}, "server.url"),
+        ({"server": {"url": 4100}}, "server.url"),
+        ({"server": {"port": 1}}, "server.port"),
+        ({"timing": {"jitter": 1}}, "timing.jitter"),
+        ({"timing": {"sweep_interval": True}}, "timing.sweep_interval"),
+        ({"timing": {"sweep_interval": "30"}}, "timing.sweep_interval"),
+        ({"timing": {"retry_initial": 2, "retry_max": 1}}, "timing.retry_max"),
+        ({"timing": {"kill_grace": 20, "stop_timeout": 10}}, "timing.kill_grace"),
+        ({"timing": {"kill_grace": 10, "stop_timeout": 10}}, "timing.kill_grace"),
+        ({"server": "x"}, "server"),
+    ],
+)
+def test_top_level_errors(tmp_path: Path, data: dict[str, Any], key: str) -> None:
+    config = base(**data)
+    if data.get("actor", "") is None:
+        del config["actor"]
+    error = refused(tmp_path, config)
+    assert error.key == key
+    assert key in error.message
+
+
+# Other timings that let each one reach the ends of its range.
+ROOM: dict[str, dict[str, float]] = {
+    "kill_grace": {"stop_timeout": 3600},
+    "stop_timeout": {"kill_grace": 0.5},
+    "retry_initial": {"retry_max": 3600},
+    "retry_max": {"retry_initial": 0.05},
+}
+
+
+@pytest.mark.parametrize("name", sorted(TIMING))
+def test_timing_ranges(tmp_path: Path, name: str) -> None:
+    _default, low, high = TIMING[name]
+    for value, ok in (
+        (low, True),
+        (high, True),
+        (low - 0.01, False),
+        (high + 1, False),
+    ):
+        path = write(tmp_path, base(timing={name: value, **ROOM.get(name, {})}))
+        if ok:
+            settings, _ = load_config(path)
+            assert getattr(settings.timing, name) == value
+        else:
+            with pytest.raises(ConfigError) as caught:
+                load_config(path)
+            assert caught.value.key == f"timing.{name}"
+
+
+def test_decimal_timings(tmp_path: Path) -> None:
+    settings, _ = load_config(write(tmp_path, base(timing={"sweep_interval": 0.5})))
+    assert settings.timing.sweep_interval == 0.5
+
+
+def test_unknown_key_in_a_profile(tmp_path: Path) -> None:
+    error = refused(tmp_path, profile_with(comand=["S"]))
+    assert error.key == "profiles.stand-in.comand"
+
+
+# -- profiles -----------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("keys", "key"),
+    [
+        ({"command": ["S", "{cardid}"]}, "profiles.stand-in.command[1]"),
+        ({"command": ["S", "{card"]}, "profiles.stand-in.command[1]"),
+        ({"command": ["S", "card}"]}, "profiles.stand-in.command[1]"),
+        ({"command": ["S", "{}"]}, "profiles.stand-in.command[1]"),
+        ({"command": "S {card}"}, "profiles.stand-in.command"),
+        ({"command": []}, "profiles.stand-in.command"),
+        ({"command": ["S"] * 101}, "profiles.stand-in.command"),
+        ({"command": [""]}, "profiles.stand-in.command[0]"),
+        ({"command": ["S", "a\u0000b"]}, "profiles.stand-in.command[1]"),
+        ({"command": ["S", "x" * 4097]}, "profiles.stand-in.command[1]"),
+        ({"command": ["S", 3]}, "profiles.stand-in.command[1]"),
+        ({"reporter": "dispatcher"}, "profiles.stand-in.reporter"),
+        ({"reporter": None}, "profiles.stand-in.reporter"),
+        ({"reporter": "a\tb"}, "profiles.stand-in.reporter"),
+        ({"timeout": 0.05}, "profiles.stand-in.timeout"),
+        ({"timeout": 604_801}, "profiles.stand-in.timeout"),
+        ({"max_parallel": 0}, "profiles.stand-in.max_parallel"),
+        ({"max_parallel": 65}, "profiles.stand-in.max_parallel"),
+        ({"output_limit": 100}, "profiles.stand-in.output_limit"),
+        ({"output_limit": 1_073_741_825}, "profiles.stand-in.output_limit"),
+        ({"env": {"KABAN_ACTOR": "owner"}}, "profiles.stand-in.env.KABAN_ACTOR"),
+        ({"env": {"1BAD": "x"}}, "profiles.stand-in.env.1BAD"),
+        ({"env": {"GOOD": 1}}, "profiles.stand-in.env.GOOD"),
+        ({"env": {"GOOD": "a\u0000"}}, "profiles.stand-in.env.GOOD"),
+        ({"env": "x"}, "profiles.stand-in.env"),
+        ({"workdir": "nowhere"}, "profiles.stand-in.workdir"),
+    ],
+)
+def test_profile_errors(tmp_path: Path, keys: dict[str, Any], key: str) -> None:
+    data = profile_with(**keys)
+    if keys.get("reporter", "") is None:
+        del data["profiles"]["stand-in"]["reporter"]
+    error = refused(tmp_path, data)
+    assert error.key == key
+    assert key in error.message
+
+
+def test_placeholders_and_braces_accepted(tmp_path: Path) -> None:
+    command = [sys.executable, "{board}", "--card={card}", "{run}", "{lane}"]
+    command += ["{run_dir}", "{skill_file}", "{{card}}", "}}{{"]
+    settings, _ = load_config(write(tmp_path, profile_with(command=command)))
+    assert settings.profiles["stand-in"].command == tuple(command)
+
+
+def test_no_profile(tmp_path: Path) -> None:
+    data = base()
+    del data["profiles"]
+    assert refused(tmp_path, data).key == "profiles"
+
+
+def test_profile_name_with_a_line_break(tmp_path: Path) -> None:
+    data = base()
+    data["profiles"] = {"a\nb": data["profiles"]["stand-in"]}
+    assert refused(tmp_path, data).key == "profiles.a\nb"
+
+
+def test_too_many_profiles(tmp_path: Path) -> None:
+    data = base()
+    one = data["profiles"]["stand-in"]
+    data["profiles"] = {f"p{i}": dict(one) for i in range(51)}
+    assert refused(tmp_path, data).key == "profiles"
+
+
+# -- paths --------------------------------------------------------------------
+
+
+def test_relative_and_absolute_paths(tmp_path: Path) -> None:
+    folder = tmp_path / "F"
+    folder.mkdir()
+    (folder / "work").mkdir()
+    elsewhere = tmp_path / "elsewhere"
+    (elsewhere / "skills").mkdir(parents=True)
+    (elsewhere / "work").mkdir()
+    relative = profile_with(workdir="work", reporter_token_file="r.token")
+    relative.update(state_dir="st", skills_dir="skills", log_file="d.log")
+    relative["server"] = {"token_file": "d.token"}
+    (folder / "d.token").write_text(make_token())
+    (folder / "r.token").write_text(make_token())
+    settings, _ = load_config(write(folder, relative))
+    assert settings.state_dir == folder / "st"
+    assert settings.skills_dir == folder / "skills"
+    assert settings.log_file == folder / "d.log"
+    assert settings.server.token_file == folder / "d.token"
+    assert settings.profiles["stand-in"].workdir == folder / "work"
+    assert settings.profiles["stand-in"].reporter_token_file == folder / "r.token"
+    (elsewhere / "d.token").write_text(make_token())
+    (elsewhere / "r.token").write_text(make_token())
+    absolute = profile_with(
+        workdir=str(elsewhere / "work"),
+        reporter_token_file=str(elsewhere / "r.token"),
+    )
+    absolute["server"] = {"token_file": str(elsewhere / "d.token")}
+    absolute.update(
+        state_dir=str(elsewhere / "st"),
+        skills_dir=str(elsewhere / "skills"),
+        log_file=str(elsewhere / "d.log"),
+    )
+    settings, _ = load_config(write(folder, absolute))
+    assert settings.state_dir == elsewhere / "st"
+    assert settings.skills_dir == elsewhere / "skills"
+    assert settings.log_file == elsewhere / "d.log"
+    assert settings.profiles["stand-in"].workdir == elsewhere / "work"
+    assert settings.server.token_file == elsewhere / "d.token"
+    assert settings.profiles["stand-in"].reporter_token_file == elsewhere / "r.token"
+
+
+def test_paths_follow_the_file_not_the_working_directory(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    folder = tmp_path / "F"
+    folder.mkdir()
+    other = tmp_path / "G"
+    other.mkdir()
+    path = write(folder, base())
+    monkeypatch.chdir(other)
+    settings, _ = load_config(Path(os.path.relpath(path, other)))
+    assert settings.state_dir == folder / "state"
+
+
+def test_skills_folder_missing(tmp_path: Path) -> None:
+    assert refused(tmp_path, base(skills_dir="nowhere")).key == "skills_dir"
+
+
+def test_state_dir_created_private(tmp_path: Path) -> None:
+    settings, _ = load_config(write(tmp_path, base()))
+    assert not settings.state_dir.exists()
+    prepare_state_dir(settings)
+    assert stat.S_IMODE(settings.state_dir.stat().st_mode) == 0o700
+
+
+def test_state_dir_under_a_regular_file(tmp_path: Path) -> None:
+    (tmp_path / "file.txt").write_text("x")
+    settings, _ = load_config(write(tmp_path, base(state_dir="file.txt/state")))
+    with pytest.raises(ConfigError) as caught:
+        prepare_state_dir(settings)
+    assert caught.value.key == "state_dir"
+
+
+# -- tokens -------------------------------------------------------------------
+
+
+def with_token_file(tmp_path: Path, content: bytes, **top: Any) -> dict[str, Any]:
+    (tmp_path / "d.token").write_bytes(content)
+    data = base(**top)
+    data["server"] = {"token_file": "d.token", **data.get("server", {})}
+    return data
+
+
+def test_token_file_with_and_without_a_line_feed(tmp_path: Path) -> None:
+    token = make_token()
+    for content in (token.encode(), (token + "\n").encode()):
+        _, secrets = load_config(write(tmp_path, with_token_file(tmp_path, content)))
+        assert secrets.dispatcher_token == token
+
+
+@pytest.mark.parametrize(
+    "content",
+    [b"kaban_secret-typo\n", b"", b"x\n\n", ("kaban_" + "A" * 64).encode()],
+)
+def test_token_file_that_is_not_a_token(tmp_path: Path, content: bytes) -> None:
+    error = refused(tmp_path, with_token_file(tmp_path, content))
+    assert error.key == "server.token_file"
+    assert str(tmp_path / "d.token") in error.message
+    assert "secret-typo" not in error.message
+
+
+def test_token_file_with_two_line_feeds(tmp_path: Path) -> None:
+    content = (make_token() + "\n\n").encode()
+    assert refused(tmp_path, with_token_file(tmp_path, content)).key == (
+        "server.token_file"
+    )
+
+
+def test_reporter_token_file_missing(tmp_path: Path) -> None:
+    error = refused(tmp_path, profile_with(reporter_token_file="none.token"))
+    assert error.key == "profiles.stand-in.reporter_token_file"
+    assert str(tmp_path / "none.token") in error.message
+
+
+def test_token_pasted_into_env(tmp_path: Path) -> None:
+    pasted = "kaban_" + "0123456789abcdef" * 4
+    error = refused(tmp_path, profile_with(env={"HARNESS_KEY": pasted}))
+    assert error.key == "profiles.stand-in.env.HARNESS_KEY"
+    assert "0123456789abcdef0123456789abcdef" not in error.message
+
+
+def test_token_anywhere_in_the_file(tmp_path: Path) -> None:
+    pasted = "kaban_" + "ABCDEF0123456789" * 4
+    error = refused(tmp_path, profile_with(command=[sys.executable, f"--t={pasted}"]))
+    assert error.key == "profiles.stand-in.command[1]"
+    assert pasted not in error.message
+
+
+def test_plain_http_to_another_host_with_a_token(tmp_path: Path) -> None:
+    data = with_token_file(
+        tmp_path, make_token().encode(), server={"url": "http://kaban.example:4100"}
+    )
+    assert refused(tmp_path, data).key == "server.url"
+
+
+@pytest.mark.parametrize(
+    "url", ["http://localhost:4100", "http://[::1]:4100/", "https://kaban.example"]
+)
+def test_safe_addresses_with_a_token(tmp_path: Path, url: str) -> None:
+    data = with_token_file(tmp_path, make_token().encode(), server={"url": url})
+    settings, _ = load_config(write(tmp_path, data))
+    assert settings.server.url == url
+
+
+def test_reporter_token_must_differ(tmp_path: Path) -> None:
+    token = make_token()
+    (tmp_path / "r.token").write_text(token)
+    data = with_token_file(tmp_path, token.encode())
+    data["profiles"]["stand-in"]["reporter_token_file"] = "r.token"
+    error = refused(tmp_path, data)
+    assert error.key == "profiles.stand-in.reporter_token_file"
+    assert token not in error.message
+
+
+# -- settings in effect -------------------------------------------------------
+
+
+def test_settings_json_for_c(tmp_path: Path) -> None:
+    folder = tmp_path / "F"
+    folder.mkdir()
+    program = str(Path(sys.executable))
+    token = make_token()
+    (folder / "d.token").write_text(token)
+    data = {
+        "actor": "dispatcher",
+        "server": {"url": "http://127.0.0.1:4555", "token_file": "d.token"},
+        "timing": {
+            "sweep_interval": 2,
+            "request_timeout": 2,
+            "retry_initial": 0.2,
+            "retry_max": 1,
+            "start_timeout": 5,
+            "kill_grace": 1,
+            "exit_grace": 1,
+            "stop_timeout": 10,
+        },
+        "profiles": {
+            "stand-in": {
+                "command": [program, "{card}", "{run}"],
+                "reporter": "agent:stand-in",
+                "timeout": 20,
+            }
+        },
+    }
+    settings, _ = load_config(write(folder, data))
+    expected: dict[str, Any] = {
+        "actor": "dispatcher",
+        "boards": None,
+        "state_dir": str(folder / "state"),
+        "skills_dir": str(folder / "skills"),
+        "max_runs": 4,
+        "log_file": None,
+        "server": {
+            "url": "http://127.0.0.1:4555",
+            "token_file": str(folder / "d.token"),
+        },
+        "timing": {
+            "sweep_interval": 2,
+            "stream_silence": 15,
+            "request_timeout": 2,
+            "retry_initial": 0.2,
+            "retry_max": 1,
+            "start_timeout": 5,
+            "kill_grace": 1,
+            "exit_grace": 1,
+            "stop_timeout": 10,
+        },
+        "profiles": {
+            "stand-in": {
+                "command": [program, "{card}", "{run}"],
+                "reporter": "agent:stand-in",
+                "reporter_token_file": None,
+                "workdir": None,
+                "timeout": 20,
+                "max_parallel": 1,
+                "output_limit": 1_048_576,
+                "env": {},
+            }
+        },
+    }
+    found = settings_json(settings)
+    assert found == expected
+    assert token not in repr(found)
+
+
+# -- the program lookup -------------------------------------------------------
+
+
+def lookup_errors(folder: Path, data: dict[str, Any]) -> list[ConfigError]:
+    from kaban_dispatcher.adapters.command import CommandAdapter
+    from kaban_dispatcher.log import Log
+
+    settings, _ = load_config(write(folder, data))
+    adapter = CommandAdapter(Log(), settings.config_dir, {"PATH": str(folder / "bin")})
+    return adapter.check(settings.profiles["stand-in"])
+
+
+def test_program_not_found(tmp_path: Path) -> None:
+    errors = lookup_errors(tmp_path, profile_with(command=["no-such-program-here"]))
+    assert [error.key for error in errors] == ["profiles.stand-in.command[0]"]
+
+
+def test_program_found_on_the_commands_path(tmp_path: Path) -> None:
+    (tmp_path / "bin").mkdir()
+    program = tmp_path / "bin" / "harness"
+    program.write_text("#!/bin/sh\n")
+    program.chmod(0o755)
+    assert lookup_errors(tmp_path, profile_with(command=["harness"])) == []
+    elsewhere = tmp_path / "other"
+    elsewhere.mkdir()
+    (elsewhere / "harness").write_text("#!/bin/sh\n")
+    (elsewhere / "harness").chmod(0o755)
+    data = profile_with(command=["harness"], env={"PATH": str(elsewhere)})
+    assert lookup_errors(tmp_path, data) == []
+
+
+def test_program_path_from_the_configuration_folder(tmp_path: Path) -> None:
+    (tmp_path / "tools").mkdir()
+    program = tmp_path / "tools" / "harness"
+    program.write_text("#!/bin/sh\n")
+    assert len(lookup_errors(tmp_path, profile_with(command=["tools/harness"]))) == 1
+    program.chmod(0o755)
+    assert lookup_errors(tmp_path, profile_with(command=["tools/harness"])) == []
