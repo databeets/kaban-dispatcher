@@ -4,10 +4,10 @@
 
 See `proposal.md` for why and what, and the seven specs for behaviour. This is a new repository with no code. What shapes the approach:
 
-- **The Kaban server** is a separate project. The dispatcher consumes its specs as they will stand once `add-board-workflows`, `add-actor-identity`, `add-card-comments`, `add-runs` (with its amendment for the dispatcher: one run per lane visit, the card's `run` as the visit's run, a move conditional on `lane_revision`, and `GET /api/v1/whoami`) and `add-stream-ping` are archived. What it uses:
+- **The Kaban server** is a separate project. The dispatcher consumes its specs as they will stand once `add-board-workflows`, `add-actor-identity`, `add-card-comments`, `add-runs` (with its amendment for the dispatcher: one run per lane visit, the card's `run` as the visit's run, a move conditional on `lane_revision`, and `GET /api/v1/whoami`), `add-stream-ping` and `add-board-delete` (an owner deletes a board whole, refused while any of its runs is `claimed` or `running`; one `board.deleted` event; 404 for the board afterwards; the key free again at once) are archived. What it uses:
   - `GET /api/v1/boards`, `GET .../boards/<b>/workflow` (lanes with `kind`, `skill`, `runner`; `actors`; `outcomes`), `GET .../cards` (with `lane_revision`, `depends_on`, and `run`: `null` or the current visit's run as `id`, `state`, `runner`, `claimed_by`, `claimed`, `started`, `ended`), `GET .../cards/<id>` (with `body`), `POST .../cards/<id>/move` (with `lane_revision`);
   - runs: `POST .../cards/<id>/runs` (claim; 409 `run-exists` carries the visit's `run`), `GET .../runs/<run>`, `POST .../runs/<run>/report`, and the 409 `reason` values;
-  - the stream `GET /api/v1/events/stream` with `card.moved`, `card.updated`, `workflow.replaced`, `run.changed` and `stream.ping`;
+  - the stream `GET /api/v1/events/stream` with `card.moved`, `card.updated`, `workflow.replaced`, `run.changed`, `board.deleted` and `stream.ping`;
   - identity: `GET /api/v1/whoami`, `Authorization: Bearer` on writes, and the client's `KABAN_URL`, `KABAN_BOARD`, `KABAN_ACTOR` and `KABAN_TOKEN`.
 - **It does not use** `GET .../cards/<id>/runs` or `GET .../boards/<b>/open-runs`: the card lists carry everything a sweep needs.
 - **The command-line client** `kaban` is what an agent inside a harness uses (`kaban card show`, `kaban run report`). It refuses to run when both `KABAN_TOKEN` and `KABAN_TOKEN_FILE` are set, so the command's environment must be clean of inherited `KABAN_` settings.
@@ -121,6 +121,7 @@ Placeholders: `{board}`, `{card}`, `{run}`, `{lane}`, `{run_dir}`, `{skill_file}
 | `sweep.started` | info | `trigger` (`start`, `reconnect`, `interval`, `slot-free`, `workflow-replaced`, `done-lane`) |
 | `sweep.finished` | info | `claimed` |
 | `sweep.failed` | warn | |
+| `board.dropped` | info | |
 | `board.skipped` | warn | `reason` (`not-dispatcher`, `board-missing`) |
 | `card.skipped` | info | `lane`, `lane_revision`, `runner`, `skill`, `reason` (`has-run`, `blocked`, `no-slot`, `skill-missing`) |
 | `run.claimed` | info | `lane`, `lane_revision`, `runner`, `skill`, `reporter`, `adopted` |
@@ -137,9 +138,9 @@ Placeholders: `{board}`, `{card}`, `{run}`, `{lane}`, `{run_dir}`, `{skill_file}
 | `report.refused` | info for `run-ended`, else warn | `status`, `reason` |
 | `run.unreported` | error | |
 | `card.moved` | info | `outcome`, `from`, `to` |
-| `move.skipped` | info | `outcome`, `reason` (`no-target`, `card-moved`, `card-elsewhere`) |
+| `move.skipped` | info | `outcome`, `reason` (`no-target`, `card-moved`, `card-elsewhere`, `board-deleted`) |
 | `move.refused` | warn | `outcome`, `to`, `status` |
-| `check.ok`, `check.problem` (error), `check.note` | | `subject`, `lane`, `profile`, `reason` |
+| `check.ok`, `check.problem` (error), `check.note` | | `subject`, `lane`, `profile`, `reason` (problem: `not-dispatcher`, `skill-missing`; note: `profile-unused`, `board-missing`) |
 
 `message` is free text. Any `kaban_` plus 64 hexadecimal characters in a line is written `kaban_[hidden]`.
 
@@ -224,7 +225,8 @@ Rejected: an `asyncio` HTTP client written by hand on `asyncio.open_connection` 
 
 - One `GET /api/v1/events/stream` without filter and without `Authorization`.
 - The socket time limit of that connection is `stream_silence`. Any bytes (an event, a ping, a comment) reset it, so a read that times out means silence: `stream.lost` with `reason` `silent`. A clean end is `closed`; anything else is `error`.
-- The parser is a minimal server-sent events reader: `event:`, `data:` (joined with line feeds), `id:`, comment lines ignored, a blank line ends a message. Messages of type `stream.ping` and unknown types are dropped after resetting the silence clock; `card.moved`, `card.updated`, `workflow.replaced` and `run.changed` go to the dispatcher.
+- The parser is a minimal server-sent events reader: `event:`, `data:` (joined with line feeds), `id:`, comment lines ignored, a blank line ends a message. Messages of type `stream.ping` and unknown types are dropped after resetting the silence clock; `card.moved`, `card.updated`, `workflow.replaced`, `run.changed` and `board.deleted` go to the dispatcher.
+- The stream is never filtered, so the end of a board-filtered stream after `board.deleted` never happens here: the unfiltered stream stays open across deletes, and nothing more is needed.
 - On loss, the thread ends; the loop waits the retry delay, starts a new thread, and on `stream.connected` asks for a sweep with `trigger` `reconnect` (the first connection asks for `start`).
 - There is no `Last-Event-ID` replay, because the server has none; the sweep covers the gap.
 
@@ -293,6 +295,14 @@ No card read and no `revision` are needed: the `lane_revision` condition is exac
 
 **Catch-up:** a sweep that finds, in a served lane, a card whose `run` has `claimed_by` the actor, an ended `state`, is not held and is not yet in the `caught_up` set, adds it there and runs steps 2 and 3 with the run's `lane` and the card's `lane_revision`. Such a run was always ended by a report, since a move out of the lane would have made the card's `run` `null`. A run reported `failed` by the lost-run rule goes the same way at once.
 
+### 8a. Deleted boards
+
+- **`board.deleted` for a served board:** remove its workflow cache and its `not-dispatcher` marks, take it out of every pending sweep, log `board.dropped` once, and mark the absence as begun by a drop (so the next sweeps that find a named board missing write no `board.skipped`). The stream and the program carry on. For a board it does not serve, the event is ignored.
+- **Held runs on it:** the server refuses a delete while any run is `claimed` or `running`, so a held run on a deleted board has already ended; its task is only waiting for its command to exit or about to move the card. The task gets a `board-gone` flag: the command is still ended as usual (exit grace, then signals), so nothing is left running; no report, no read and no move is sent; the outcome is logged `move.skipped` `board-deleted`; the run folder stays; the slot is freed when the command has ended. A catch-up not yet made is dropped with the board's state.
+- **A 404 under a board** (the delete raced a read, a claim or a move): a sweep's board read ends that board's part of the sweep with `board.skipped` `board-missing`; a claim's or move's 404 is `claim.refused` or `move.refused` with `status` 404, written once and never retried, like any other 4xx.
+- **The same key again:** the next `card.moved` event on that board, or the next sweep, reads its workflow afresh, exactly as for a board never seen. Card ids are never reused across boards, so no per-card set can match a card of the new board; the once-only log sets are kept as they are.
+- **A named board missing** (at start or after a delete) is noted once per absence and served when it appears; it is never a reason to exit.
+
 ### 9. Dependencies
 
 No runtime dependency beyond the standard library:
@@ -315,7 +325,7 @@ A 401 on any request sets the stop flag with `reason` `token-refused` and the fi
 
 - **Start:** decisions in the order of the `dispatcher-command` spec. `state_dir` is created after the configuration is valid and before the started line.
 - **Stop:** `SIGTERM` and `SIGINT` handlers set the stop flag (`loop.add_signal_handler`). The stop deadline is `stop_timeout` from the first signal; held runs end their commands, report and move as in decision 6; a task still not done at the deadline is cancelled and logged `run.unreported`. A second signal calls `kill()` on every handle at once.
-- **`--check`:** the configuration, one `GET /api/v1/boards` (exit 4 on failure), `GET /api/v1/whoami` (exit 5 on 401, 3 for another actor), then for each served board its workflow: `board-missing` for a named board the server does not list, `not-dispatcher` for a board with a served lane where the actor is not listed, `skill-missing` for each served lane whose skill cannot be read, `profile-unused` for a profile no served lane names. It sends no `POST` and writes nothing on disk.
+- **`--check`:** the configuration, one `GET /api/v1/boards` (exit 4 on failure), `GET /api/v1/whoami` (exit 5 on 401, 3 for another actor), then for each served board its workflow: a `check.note` `board-missing` for a named board the server does not list (not a problem: it is served once it exists), `not-dispatcher` for a board with a served lane where the actor is not listed, `skill-missing` for each served lane whose skill cannot be read, `profile-unused` for a profile no served lane names. It sends no `POST` and writes nothing on disk.
 
 ### 12. Internal errors
 

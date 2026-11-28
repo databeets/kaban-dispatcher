@@ -49,7 +49,7 @@ The log SHALL have `server.reachable` when the server first answers and after it
 - **THEN** the log has at least one `sweep.started` line with `trigger` `"interval"`
 
 ### Requirement: Dispatch events
-The log SHALL have `board.skipped` (`reason`), `card.skipped` (`lane`, `lane_revision`, `runner`, `skill`, `reason`: `has-run`, `blocked`, `no-slot` or `skill-missing`), `run.claimed` (`lane`, `lane_revision`, `runner`, `skill`, `reporter`, `adopted`) and `claim.refused` (`lane`, `lane_revision`, `status`, `reason`), at `info` but `warn` for `board.skipped` and for a `claim.refused` that is not 409.
+The log SHALL have `board.dropped`, `board.skipped` (`reason`: `not-dispatcher` or `board-missing`), `card.skipped` (`lane`, `lane_revision`, `runner`, `skill`, `reason`: `has-run`, `blocked`, `no-slot` or `skill-missing`), `run.claimed` (`lane`, `lane_revision`, `runner`, `skill`, `reporter`, `adopted`) and `claim.refused` (`lane`, `lane_revision`, `status`, `reason`), at `info` but `warn` for `board.skipped` and for a `claim.refused` that is not 409.
 
 #### Scenario: A claim line
 - **GIVEN** the dispatcher is running
@@ -65,7 +65,7 @@ The log SHALL have `command.started` (`pid`, `command`, `workdir`, `run_dir`), `
 - **THEN** the log has, for run `r1`, a `command.started` line whose `pid` is `S`'s process id and whose `command` is the list of arguments `S` received with its program first, and a `command.ended` line with `exit_status` 3 and `signal` `null`
 
 ### Requirement: Outcome events
-The log SHALL have `run.ended` (`state`, `end_reason`, `ended_by`) when a run it holds or catches up has ended, `run.reported` (`state`, `reason`) for each report it makes, `report.refused` (`status`, `reason`), `run.unreported` at `error`, `card.moved` (`outcome`, `from`, `to`), `move.skipped` (`outcome`, `reason`) and `move.refused` (`outcome`, `to`, `status`) at `warn`.
+The log SHALL have `run.ended` (`state`, `end_reason`, `ended_by`) when a run it holds or catches up has ended, `run.reported` (`state`, `reason`) for each report it makes, `report.refused` (`status`, `reason`), `run.unreported` at `error`, `card.moved` (`outcome`, `from`, `to`), `move.skipped` (`outcome`, `reason`: `no-target`, `card-moved`, `card-elsewhere` or `board-deleted`) and `move.refused` (`outcome`, `to`, `status`) at `warn`.
 
 #### Scenario: Outcome lines
 - **GIVEN** the dispatcher is running and `S` reports `done`
@@ -78,7 +78,7 @@ The log SHALL have `run.ended` (`state`, `end_reason`, `ended_by`) when a run it
 - **THEN** the log has, for run `r1`, a `run.reported` line with `state` `"failed"` and `reason` `"no-outcome"`
 
 ### Requirement: Check events
-In check mode the log SHALL have `check.ok` (`subject`), `check.problem` (`subject`, `lane`, `reason`: `board-missing`, `not-dispatcher` or `skill-missing`) at `error`, and `check.note` (`subject`, `profile`, `reason`: `profile-unused`).
+In check mode the log SHALL have `check.ok` (`subject`), `check.problem` (`subject`, `lane`, `reason`: `not-dispatcher` or `skill-missing`) at `error`, and `check.note` (`subject`, `profile`, `reason`: `profile-unused` or `board-missing`).
 
 #### Scenario: Check lines name their subject
 - **GIVEN** the server is running with board `build`
@@ -86,7 +86,7 @@ In check mode the log SHALL have `check.ok` (`subject`), `check.problem` (`subje
 - **THEN** every line other than `dispatcher.started` and `dispatcher.stopped` has an `event` that starts with `check.` or is `server.reachable`, and the `check.ok` line for board `build` has `subject` `"board"`
 
 ### Requirement: Once per decision
-A `card.skipped` or `claim.refused` line SHALL be written at most once per board, card, lane revision and reason in one life of the program, and a `board.skipped` line at most once per board, reason and version of its workflow.
+A `card.skipped` or `claim.refused` line SHALL be written at most once per board, card, lane revision and reason in one life of the program, a `board.skipped` line with `not-dispatcher` at most once per board and version of its workflow, and one with `board-missing` at most once per absence of the board.
 
 #### Scenario: Sweeps do not repeat a skip
 - **GIVEN** card `<id>` in `work` has a run at its lane revision that ended `failed`, claimed by `dispatcher-2`

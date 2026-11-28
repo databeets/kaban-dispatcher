@@ -222,3 +222,50 @@ When a claim gets no answer (no connection, no answer within `request_timeout`, 
 - **GIVEN** the dispatcher runs through a relay that forwards the first claim to the server and then closes the dispatcher's connection without passing on the answer, and passes every later request and answer, and `S` reports `done`
 - **WHEN** card `<id>` is moved to `work` and 5 seconds pass
 - **THEN** the relay has seen exactly two claim requests for `<id>`, the card has exactly one run, `r1`, with `state` `"done"`, `S` has been started exactly once, the card is in `review`, and the log has a `run.claimed` line for `<id>` with `adopted` `true`
+
+### Requirement: A deleted board is dropped
+On a `board.deleted` event for a board it serves, the dispatcher SHALL drop that board: no more sweeps of it and nothing more claimed on it, with one `board.dropped` line. It SHALL NOT count this as a lost stream or an error, and SHALL keep running.
+
+#### Scenario: The owner deletes a served board
+- **GIVEN** `C` with `boards = ["build"]`, the dispatcher runs through a relay that records every request, and a card on `build` is in `todo`
+- **WHEN** the owner deletes `build`, and 6 seconds pass, covering at least two sweeps
+- **THEN** within 2 seconds of the delete the log has exactly one `board.dropped` line with `board` `"build"`, and no `board.skipped`, `request.failed` or `stream.lost` line after it
+- **AND** the relay has seen no request under `/api/v1/boards/build/` after the delete, exactly one stream request in all, and the dispatcher is still running
+
+### Requirement: What a deleted board leaves behind
+A run it still holds on a deleted board SHALL stop mattering: its command SHALL still be ended as "A run that ends while its command runs" (`harness-command`) states, no report and no outcome move SHALL be sent for it, its outcome SHALL get one `move.skipped` line with `reason` `board-deleted`, and its run folder SHALL be kept. A catch-up move not yet made SHALL be dropped.
+
+#### Scenario: A command still ending when its board goes
+- **GIVEN** `C` with `exit_grace = 3`, the dispatcher runs through a relay that records every request, and `S` reports `done` and then sleeps
+- **WHEN** card `<id>` is moved to `work`, and once the run is `done` the owner deletes `build`
+- **THEN** `S` receives `SIGTERM` between 3 and 5 seconds after the report, the relay has seen no move request for `<id>`, the log has a `move.skipped` line for it with `reason` `"board-deleted"`, its run folder still exists, and the dispatcher is still running
+
+### Requirement: A board created again is a new board
+A board created after a delete with the same key SHALL be served like any other board when the configuration serves it (all boards, or that key by name), from its first event or the next sweep, with nothing kept from the deleted board but the once-only log sets.
+
+#### Scenario: The key used again
+- **GIVEN** `C` with `boards = ["build"]`, the dispatcher is running, and the owner has deleted `build`
+- **WHEN** the owner creates `build` again with `W` and moves a new card on it to `work`
+- **THEN** within 3 seconds of the move that card has a run `r1` claimed by `dispatcher`, and `S` has been started for it
+
+### Requirement: A named board that is missing
+A board named in `boards` that the server does not list, at start or after a delete, SHALL NOT be a failure. The dispatcher SHALL log one `board.skipped` line with `reason` `board-missing` for each time the board is found missing, unless that absence began with its `board.dropped` line, and SHALL serve the board once it exists.
+
+#### Scenario: Named but not there yet
+- **GIVEN** `C` with `boards = ["build", "later"]` and no board `later` on the server
+- **WHEN** the dispatcher is started, 6 seconds pass, and then the owner creates `later` with `W` and moves a card on it to `work`
+- **THEN** after the 6 seconds the dispatcher is still running and the log has exactly one `board.skipped` line with `board` `"later"` and `reason` `"board-missing"`
+- **AND** within 3 seconds of the move the card has a run claimed by `dispatcher`
+
+### Requirement: A board or card gone under a request
+A 404 answer to a claim, a read or a move about a board or card the dispatcher was about to act on SHALL be logged once (`claim.refused` or `move.refused` with `status` 404, or `board.skipped` with `board-missing` for a board read in a sweep) and dropped, and SHALL NOT be retried or end the program.
+
+#### Scenario: The board goes before the claim arrives
+- **GIVEN** the dispatcher runs through a relay that holds every claim request for 2 seconds before passing it on
+- **WHEN** card `<id>` is moved to `work`, and while its claim is held the owner deletes `build`
+- **THEN** the log has exactly one `claim.refused` line for `<id>` with `status` 404, `S` has not been started, the relay has seen exactly one claim request, and the dispatcher is still running
+
+#### Scenario: The board goes before the move arrives
+- **GIVEN** the dispatcher runs through a relay that holds every move request for 2 seconds before passing it on, and `S` reports `done`
+- **WHEN** card `<id>` is moved to `work`, and while the outcome move is held the owner deletes `build`
+- **THEN** the log has exactly one `move.refused` line for `<id>` with `status` 404, the relay has seen exactly one move request, and the dispatcher is still running

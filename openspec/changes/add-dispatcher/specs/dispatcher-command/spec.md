@@ -155,7 +155,7 @@ With `--check`, the dispatcher SHALL validate the configuration, reach the serve
 #### Scenario: A named board that does not exist
 - **GIVEN** the server is running and `C` has `boards = ["build", "nosuch"]`
 - **WHEN** the checker runs `kaban-dispatcher --config C --check`
-- **THEN** the exit status is 6 and the log has a `check.problem` line with `board` `"nosuch"` and `reason` `"board-missing"`
+- **THEN** the exit status is 0, and the log has a `check.note` line with `board` `"nosuch"` and `reason` `"board-missing"` and no `check.problem` line
 
 #### Scenario: The actor is not a dispatcher where a lane is served
 - **GIVEN** the server is running with board `build`, and `C` has `actor = "dispatcher-3"`
