@@ -44,6 +44,7 @@ from kaban_dispatcher.services import Services, Where
 from kaban_dispatcher.stream import StreamSupervisor
 
 MAX_SKILL_BYTES = 1_048_576
+_MAX_CONCURRENT_CLAIMS = 16
 
 
 def read_skill(skills_dir: Path, name: str | None) -> bytes | None:
@@ -92,6 +93,9 @@ class Dispatcher:
         self._sweep_wake = asyncio.Event()
         self._interval: asyncio.Task[None] | None = None
         self._unreported = 0
+        self._seq = 0
+        self._held_seq: dict[RunKey, int] = {}
+        self._claim_sem = asyncio.Semaphore(_MAX_CONCURRENT_CLAIMS)
 
     # -- running -------------------------------------------------------------
 
@@ -220,7 +224,10 @@ class Dispatcher:
                 and event.get("state") not in OPEN_STATES
             ):
                 state = event.get("state")
-                held.mark_ended(state if isinstance(state, str) else None)
+                held.mark_ended(
+                    state if isinstance(state, str) else None,
+                    confirmed=isinstance(state, str),
+                )
             return
         if not self.s.settings.serves_board(board):
             return
@@ -338,12 +345,12 @@ class Dispatcher:
         self._note_missing(set(keys))
         targets = [key for key in keys if boards is None or key in boards]
         lost = RESTARTED if trigger == "start" else LOST
-        claimed = 0
+        claim_tasks: list[asyncio.Task[bool]] = []
         for board in targets:
             if self.s.stop.stopping:
                 break
-            claimed += await self._sweep_board(board, lost)
-        return claimed
+            claim_tasks.extend(await self._sweep_board(board, lost))
+        return await self._await_claims(claim_tasks)
 
     def _note_missing(self, listed: set[str]) -> None:
         for board in listed:
@@ -371,7 +378,9 @@ class Dispatcher:
             reason="board-missing",
         )
 
-    async def _sweep_board(self, board: str, lost: Cause) -> int:
+    async def _sweep_board(self, board: str, lost: Cause) -> list[asyncio.Task[bool]]:
+        self._seq += 1
+        snapshot_seq = self._seq
         try:
             cards = await self.s.api.cards(board)
         except Transient as error:
@@ -381,32 +390,40 @@ class Dispatcher:
             if refused.status != 404:
                 # Refused, not passing trouble: this sweep moves on to the next board.
                 self.s.request_failed(refused, None, board=board)
-                return 0
+                return []
             if self.s.settings.serves_board(board):
                 self._board_missing(board)
-            return 0
-        self._watch_held(board, cards)
+            return []
+        self._watch_held(board, cards, snapshot_seq)
         self._clear_lost(board, cards, lost)
         if not self.s.settings.serves_board(board) or board in self.dropped:
-            return 0
+            return []
         try:
             workflow = await self._served_workflow(board, failing=True)
         except Transient:
             raise _SweepFailed() from None
         if workflow is None:
-            return 0
-        return await self._act(board, workflow, cards)
+            return []
+        return self._schedule_actions(board, workflow, cards)
 
-    def _watch_held(self, board: str, cards: list[Card]) -> None:
+    def _watch_held(
+        self, board: str, cards: list[Card], snapshot_seq: int | None = None
+    ) -> None:
         """Flag held runs that the card list shows ended or no longer the visit's."""
         by_id = {card.id: card for card in cards}
         for (held_board, card_id), held in self.held.items():
             if held_board != board:
                 continue
+            if snapshot_seq is not None and snapshot_seq < self._held_seq.get(
+                (held.board, held.card, held.run_id), 0
+            ):
+                continue
             card = by_id.get(card_id)
             run = None if card is None else card.run
-            if run is None or run.id != held.run_id or not run.open:
+            if run is None or run.id != held.run_id:
                 held.mark_ended()
+            elif not run.open:
+                held.mark_ended(run.state, confirmed=True)
 
     def _clear_lost(self, board: str, cards: list[Card], cause: Cause) -> None:
         """Report `failed` its own open runs that it does not hold."""
@@ -624,9 +641,9 @@ class Dispatcher:
             slots.take(profile)
         return slots
 
-    async def _act(
+    def _schedule_actions(
         self, board: str, workflow: Workflow, cards: list[Card], only: str | None = None
-    ) -> int:
+    ) -> list[asyncio.Task[bool]]:
         skills_dir = self.s.settings.skills_dir
         actions = plan_board(
             board,
@@ -637,7 +654,7 @@ class Dispatcher:
             lambda name: read_skill(skills_dir, name),
             only=only,
         )
-        claimed = 0
+        claim_tasks: list[asyncio.Task[bool]] = []
         for action in actions:
             if isinstance(action, Skip):
                 self._log_skip(board, action.card, action.lane, action.reason)
@@ -655,11 +672,29 @@ class Dispatcher:
                 if not self._slots().free(lane.runner):
                     self._log_skip(board, action.card, lane, "no-slot")
                     continue
-                if await self._claim(
-                    board, action.card, lane.slug, lane.runner, lane.skill, action.skill
-                ):
-                    claimed += 1
-        return claimed
+                claim_tasks.append(
+                    self._start_claim(
+                        board,
+                        action.card,
+                        lane.slug,
+                        lane.runner,
+                        lane.skill,
+                        action.skill,
+                    )
+                )
+        return claim_tasks
+
+    async def _await_claims(self, tasks: list[asyncio.Task[bool]]) -> int:
+        if not tasks:
+            return 0
+        results = await asyncio.gather(*(asyncio.shield(task) for task in tasks))
+        return sum(1 for result in results if result)
+
+    async def _act(
+        self, board: str, workflow: Workflow, cards: list[Card], only: str | None = None
+    ) -> int:
+        tasks = self._schedule_actions(board, workflow, cards, only=only)
+        return await self._await_claims(tasks)
 
     def _log_skip(self, board: str, card: Card, lane: Lane, reason: str) -> None:
         if not self.s.log.once(
@@ -709,6 +744,23 @@ class Dispatcher:
 
     # -- claims --------------------------------------------------------------
 
+    def _start_claim(
+        self,
+        board: str,
+        card: Card,
+        lane: str,
+        runner: str,
+        skill_name: str | None,
+        skill: bytes,
+    ) -> asyncio.Task[bool]:
+        key = (board, card.id)
+        self.attempted.add((board, card.id, card.lane_revision))
+        self.claiming.add(key)
+        self.reserved[key] = runner
+        return self._spawn_work(
+            self._claim_request(board, card, lane, runner, skill_name, skill)
+        )
+
     async def _claim(
         self,
         board: str,
@@ -718,13 +770,7 @@ class Dispatcher:
         skill_name: str | None,
         skill: bytes,
     ) -> bool:
-        key = (board, card.id)
-        self.attempted.add((board, card.id, card.lane_revision))
-        self.claiming.add(key)
-        self.reserved[key] = runner
-        task = self._spawn_work(
-            self._claim_request(board, card, lane, runner, skill_name, skill)
-        )
+        task = self._start_claim(board, card, lane, runner, skill_name, skill)
         result: bool = await asyncio.shield(task)
         return result
 
@@ -738,38 +784,52 @@ class Dispatcher:
         skill: bytes,
     ) -> bool:
         key = (board, card.id)
+        held: HeldRun | None = None
+        handed_off = False
         try:
-            claimed = await self._send_claim(board, card, lane, runner)
+            async with self._claim_sem:
+                if self.s.stop.stopping or board in self.dropped:
+                    self.attempted.discard((board, card.id, card.lane_revision))
+                    return False
+                claimed = await self._send_claim(board, card, lane, runner)
+            if claimed is None:
+                return False
+            self.given_up.discard((board, card.id, card.lane_revision))
+            run, adopted = claimed
+            profile = self.s.settings.profiles[runner]
+            held = HeldRun(self.s, profile, skill_name, skill, run, self._held_done)
+            self._seq += 1
+            self._held_seq[(board, card.id, run.id)] = self._seq
+            self.held[key] = held
+            self.s.log.emit(
+                "run.claimed",
+                "claimed a run"
+                + (" (its earlier claim's answer was lost)" if adopted else ""),
+                board=board,
+                card=card.id,
+                run=run.id,
+                lane=run.lane,
+                lane_revision=run.lane_revision,
+                runner=runner,
+                skill=run.skill,
+                reporter=profile.reporter,
+                adopted=adopted,
+            )
+            if board in self.dropped:
+                held.drop_board()
+            task = asyncio.create_task(held.life())
+            self.held_tasks.add(task)
+            task.add_done_callback(self.held_tasks.discard)
+            handed_off = True
+            return True
         finally:
             self.claiming.discard(key)
-        if claimed is None:
-            self.reserved.pop(key, None)
-            return False
-        self.given_up.discard((board, card.id, card.lane_revision))
-        run, adopted = claimed
-        profile = self.s.settings.profiles[runner]
-        held = HeldRun(self.s, profile, skill_name, skill, run, self._held_done)
-        self.held[key] = held
-        self.s.log.emit(
-            "run.claimed",
-            "claimed a run"
-            + (" (its earlier claim's answer was lost)" if adopted else ""),
-            board=board,
-            card=card.id,
-            run=run.id,
-            lane=run.lane,
-            lane_revision=run.lane_revision,
-            runner=runner,
-            skill=run.skill,
-            reporter=profile.reporter,
-            adopted=adopted,
-        )
-        if board in self.dropped:
-            held.drop_board()
-        task = asyncio.create_task(held.life())
-        self.held_tasks.add(task)
-        task.add_done_callback(self.held_tasks.discard)
-        return True
+            if not handed_off:
+                if held is not None:
+                    if self.held.get(key) is held:
+                        del self.held[key]
+                    self._held_seq.pop((board, card.id, held.run_id), None)
+                self.reserved.pop(key, None)
 
     async def _send_claim(
         self, board: str, card: Card, lane: str, runner: str
@@ -790,6 +850,8 @@ class Dispatcher:
                 if attempt == 1:
                     self.s.request_failed(error, settings.timing.retry_initial, **where)
                     await asyncio.sleep(settings.timing.retry_initial)
+                    if self.s.stop.stopping or board in self.dropped:
+                        return None
                     continue
                 self.s.request_failed(error, None, **where)
                 self._give_up(board, card, lane)
@@ -880,6 +942,7 @@ class Dispatcher:
             )
         if self.held.get(key) is held:
             del self.held[key]
+        self._held_seq.pop((held.board, held.card, held.run_id), None)
         self.reserved.pop(key, None)
         self.caught_up.add((held.board, held.card, held.run_id))
         # Never reported again in this life, the lost-run rule included: its report

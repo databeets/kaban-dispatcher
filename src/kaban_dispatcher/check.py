@@ -19,7 +19,8 @@ async def run_check(services: Services) -> int:
         return 4
     log.emit("server.reachable", "the server answered")
     try:
-        status = identity_problem(services, await api.whoami())
+        identity = await api.whoami()
+        status = identity_problem(services, identity)
     except TokenRefused:
         return 5
     except (Transient, Refused) as error:
@@ -92,4 +93,26 @@ async def run_check(services: Services) -> int:
                 profile=name,
                 reason="profile-unused",
             )
+    if identity.identity:
+        for name, profile in settings.profiles.items():
+            if profile.reporter_token_file is None:
+                problems += 1
+                log.emit(
+                    "check.problem",
+                    f"profile {name} has no reporter_token_file "
+                    "while server identity is on",
+                    subject="profile",
+                    reason="reporter-token-missing",
+                )
+    elif settings.server.token_file is not None:
+        for name, profile in settings.profiles.items():
+            if profile.reporter_token_file is None:
+                log.emit(
+                    "check.note",
+                    f"profile {name} has no reporter_token_file "
+                    "(server identity is off)",
+                    subject="profile",
+                    profile=name,
+                    reason="reporter-token-missing",
+                )
     return 6 if problems else 0

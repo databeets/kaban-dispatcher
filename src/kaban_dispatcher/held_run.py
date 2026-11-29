@@ -164,12 +164,16 @@ class HeldRun:
         self.settled = False
         self.handle: Handle | None = None
         self.last_state: str | None = None
+        self._confirmed_ended = False
         self._on_done = on_done
 
-    def mark_ended(self, state: str | None = None) -> None:
+    def mark_ended(self, state: str | None = None, *, confirmed: bool = False) -> None:
         """The run has ended (reported, cleared, or the card moved away)."""
         if state is not None:
             self.last_state = state
+            self._confirmed_ended = True
+        elif confirmed:
+            self._confirmed_ended = True
         self.ended.set()
 
     def drop_board(self) -> None:
@@ -223,7 +227,13 @@ class HeldRun:
                     pid=handle.pid,
                     **self._where(),
                 )
-                await self._end(handle, asyncio.ensure_future(handle.wait()))
+                exit_task = asyncio.ensure_future(handle.wait())
+                try:
+                    await self._end(handle, exit_task)
+                finally:
+                    if not exit_task.done():
+                        exit_task.cancel()
+                    await asyncio.gather(exit_task, return_exceptions=True)
             if self.board_gone:
                 self.settled = True
                 return
@@ -298,13 +308,21 @@ class HeldRun:
                 **self._where(),
             )
             return
-        assert cause is not None
-        final = await report_failed(
-            services, self.board, self.card, self.run_id, cause, read_first=True
-        )
-        self.settled = True  # a refused report was logged; it is not retried
-        if final is None:
-            return
+        if cause is None:
+            final = await services.read(
+                lambda: services.api.run(self.board, self.card, self.run_id),
+                **self._where(),
+            )
+            self.settled = True
+            if final is None or final.open:
+                return
+        else:
+            final = await report_failed(
+                services, self.board, self.card, self.run_id, cause, read_first=True
+            )
+            self.settled = True  # a refused report was logged; it is not retried
+            if final is None:
+                return
         ended = ended_from_run(final)
         log_run_ended(services, ended)
         await outcome_move(services, ended, lambda: self.board_gone)
@@ -316,7 +334,9 @@ class HeldRun:
             lambda: api.card(self.board, self.card), **self._where()
         )
 
-    async def _start_and_watch(self, card_json: dict[str, Any], run_dir: Any) -> Cause:
+    async def _start_and_watch(
+        self, card_json: dict[str, Any], run_dir: Any
+    ) -> Cause | None:
         services = self.services
         ctx = RunContext(
             board=self.board,
@@ -348,16 +368,24 @@ class HeldRun:
         running = asyncio.create_task(self._mark_running())
         try:
             why, info = await self._watch(handle)
-        finally:
+        except BaseException:
             if not running.done():
-                await first_of(
-                    running, timeout=services.settings.timing.request_timeout
-                )
                 running.cancel()
+            await asyncio.gather(running, return_exceptions=True)
+            raise
+        if not running.done():
+            await first_of(running, timeout=services.settings.timing.request_timeout)
+            if not running.done():
+                running.cancel()
+        await asyncio.gather(running, return_exceptions=True)
+        if not running.cancelled():
+            running.result()
         if why == "dispatcher-stopping":
             return STOPPED
         if why == "timeout":
             return cause_timeout(self.profile.timeout)
+        if why == "run-ended":
+            return None
         return cause_of_exit(info)
 
     async def _mark_running(self) -> None:
@@ -381,7 +409,7 @@ class HeldRun:
                 continue
             except Refused as error:
                 if error.reason == "run-ended":
-                    self.mark_ended()
+                    self.mark_ended(confirmed=True)
                 else:
                     services.log.emit(
                         "report.refused",
@@ -396,6 +424,36 @@ class HeldRun:
                 return
             services.log.emit("run.running", "the run is running", **self._where())
             return
+
+    async def _is_still_open(
+        self,
+        exit_task: asyncio.Future[ExitInfo],
+        stop_wait: asyncio.Future[Any],
+        timeout: float,
+    ) -> bool:
+        """Verify with the server when an end signal carried no terminal state."""
+        if self.board_gone or self._confirmed_ended:
+            return False
+        run_check = asyncio.ensure_future(
+            self.services.api.run(self.board, self.card, self.run_id)
+        )
+        try:
+            await first_of(run_check, exit_task, stop_wait, timeout=timeout)
+            if not run_check.done():
+                return False
+            try:
+                run = run_check.result()
+            except TokenRefused:
+                raise
+            except Refused, Transient:
+                return False
+        finally:
+            if not run_check.done():
+                run_check.cancel()
+            await asyncio.gather(run_check, return_exceptions=True)
+        if self.board_gone or self._confirmed_ended:
+            return False
+        return run.open
 
     async def _watch(self, handle: Handle) -> tuple[str | None, ExitInfo]:
         """Wait for the command's end; end it on time limit, run end or stop."""
@@ -417,6 +475,24 @@ class HeldRun:
                     why = "timeout"
                     break
                 if self.ended.is_set():
+                    if not self.board_gone and not self._confirmed_ended:
+                        self.ended.clear()
+                        ended_wait.cancel()
+                        await asyncio.gather(ended_wait, return_exceptions=True)
+                        ended_wait = asyncio.ensure_future(self.ended.wait())
+                        if await self._is_still_open(exit_task, stop_wait, left):
+                            continue
+                        if exit_task.done():
+                            break
+                        if stop.is_set():
+                            why = "dispatcher-stopping"
+                            break
+                        left = deadline - time.monotonic()
+                        if left <= 0:
+                            why = "timeout"
+                            break
+                        self._confirmed_ended = True
+                        self.ended.set()
                     grace = min(timing.exit_grace, left)
                     await first_of(exit_task, stop_wait, timeout=grace)
                     if exit_task.done():
@@ -429,27 +505,32 @@ class HeldRun:
                         why = "run-ended"
                     break
                 await first_of(exit_task, stop_wait, ended_wait, timeout=left)
+            if why is not None:
+                services.log.emit(
+                    "command.stopping",
+                    f"ending the command ({why})",
+                    reason=why,
+                    pid=handle.pid,
+                    **self._where(),
+                )
+                await self._end(handle, exit_task)
+            info = await exit_task
+            if why is None and handle.alive():
+                services.log.emit(
+                    "command.group-ended",
+                    "the command exited; ending the processes left in its group",
+                    pid=handle.pid,
+                    **self._where(),
+                )
+                await self._end(handle, exit_task)
         finally:
             stop_wait.cancel()
             ended_wait.cancel()
-        if why is not None:
-            services.log.emit(
-                "command.stopping",
-                f"ending the command ({why})",
-                reason=why,
-                pid=handle.pid,
-                **self._where(),
+            if not exit_task.done():
+                exit_task.cancel()
+            await asyncio.gather(
+                stop_wait, ended_wait, exit_task, return_exceptions=True
             )
-            await self._end(handle, exit_task)
-        info = await exit_task
-        if why is None and handle.alive():
-            services.log.emit(
-                "command.group-ended",
-                "the command exited; ending the processes left in its group",
-                pid=handle.pid,
-                **self._where(),
-            )
-            await self._end(handle, exit_task)
         services.log.emit(
             "command.ended",
             "the command ended",

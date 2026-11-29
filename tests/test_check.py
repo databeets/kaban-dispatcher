@@ -102,3 +102,71 @@ def test_check_with_a_refused_token(tmp_path: Path) -> None:
         assert kaban.seen("POST") == []
     finally:
         kaban.stop()
+
+
+def test_check_missing_reporter_token_when_identity_on(tmp_path: Path) -> None:
+    tokens = Tokens()
+    kaban = FakeKaban(
+        tokens={
+            tokens.dispatcher: "dispatcher",
+            tokens.agent: "agent:stand-in",
+            tokens.owner: "owner",
+        }
+    ).start()
+    kaban.create_board("build")
+    folder = Folder(tmp_path / "F", kaban)
+    try:
+        (folder.path / "d.token").write_text(tokens.dispatcher)
+        status, lines = check(
+            folder, server={"url": kaban.url, "token_file": "d.token"}
+        )
+        assert status == 6
+        (problem,) = findings(lines, "check.problem")
+        assert (problem["subject"], problem["reason"]) == (
+            "profile",
+            "reporter-token-missing",
+        )
+        assert "stand-in" in str(problem["message"])
+        assert "reporter_token_file" in str(problem["message"])
+    finally:
+        kaban.stop()
+
+
+def test_check_with_reporter_token_when_identity_on(tmp_path: Path) -> None:
+    tokens = Tokens()
+    kaban = FakeKaban(
+        tokens={
+            tokens.dispatcher: "dispatcher",
+            tokens.agent: "agent:stand-in",
+            tokens.owner: "owner",
+        }
+    ).start()
+    kaban.create_board("build")
+    folder = Folder(tmp_path / "F", kaban)
+    try:
+        (folder.path / "d.token").write_text(tokens.dispatcher)
+        (folder.path / "a.token").write_text(tokens.agent)
+        status, lines = check(
+            folder,
+            server={"url": kaban.url, "token_file": "d.token"},
+            profile={"reporter_token_file": "a.token"},
+        )
+        assert status == 0
+        assert findings(lines, "check.problem") == []
+    finally:
+        kaban.stop()
+
+
+def test_check_with_server_token_and_identity_off_is_only_noted(
+    build: FakeKaban, folder: Folder
+) -> None:
+    from tests.conftest import make_token
+
+    (folder.path / "d.token").write_text(make_token())
+    status, lines = check(folder, server={"url": build.url, "token_file": "d.token"})
+    assert status == 0
+    assert findings(lines, "check.problem") == []
+    notes = findings(lines, "check.note")
+    assert [(n["profile"], n["reason"]) for n in notes] == [
+        ("stand-in", "reporter-token-missing")
+    ]

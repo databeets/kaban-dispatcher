@@ -192,8 +192,8 @@ One JSON object per line on standard error, also appended to `log_file` when set
 | `move.skipped` | info | `outcome`, `reason` (`no-target`, `card-moved`, `card-elsewhere`, `board-deleted`) |
 | `move.refused` | warn | `outcome`, `to`, `status`, `reason` (the server's, or `null`) |
 | `check.ok` | info | `subject` |
-| `check.problem` | error | `subject`, `lane`, `reason` (`not-dispatcher`, `skill-missing`) |
-| `check.note` | info | `subject`, `profile`, `reason` (`profile-unused`, `board-missing`) |
+| `check.problem` | error | `subject`, `lane`, `reason` (`not-dispatcher`, `skill-missing`, `reporter-token-missing`) |
+| `check.note` | info | `subject`, `profile`, `reason` (`profile-unused`, `board-missing`, `reporter-token-missing`) |
 | `claim.given-up` | warn | `lane`, `lane_revision` |
 | `log.file-failed` | error | `path` |
 
