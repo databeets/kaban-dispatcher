@@ -6,7 +6,7 @@ import re
 import tomllib
 import unicodedata
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
@@ -21,6 +21,23 @@ from kaban_dispatcher.tokens import (
 
 DEFAULT_CONFIG_FILE = "kaban-dispatcher.toml"
 PLACEHOLDERS = ("board", "card", "run", "lane", "run_dir", "skill_file")
+ADAPTERS = ("command", "claude")
+EFFORTS = ("low", "medium", "high", "xhigh", "max")
+PERMISSION_MODES = ("acceptEdits", "auto", "bypassPermissions", "dontAsk", "plan")
+WORKTREE_CLEANUPS = ("on-done", "always", "never")
+_MAX_BUDGET_USD = 100_000.0
+_CLAUDE_ONLY_KEYS = (
+    "model",
+    "effort",
+    "permission_mode",
+    "allowed_tools",
+    "max_budget_usd",
+    "repos_dir",
+    "repos",
+    "worktree",
+    "base_branch",
+    "cleanup_worktree",
+)
 
 _BOARD_KEY = re.compile(r"[a-z][a-z0-9]{1,19}")
 _ENV_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
@@ -79,6 +96,17 @@ class Profile:
     output_limit: int
     env: Mapping[str, str]
     inherit_env: tuple[str, ...] = ()
+    adapter: str = "command"
+    model: str | None = None
+    effort: str | None = None
+    permission_mode: str | None = None
+    allowed_tools: tuple[str, ...] = ()
+    max_budget_usd: float | None = None
+    repos_dir: Path | None = None
+    repos: Mapping[str, Path] = field(default_factory=dict)
+    worktree: bool = True
+    base_branch: str | None = None
+    cleanup_worktree: str = "on-done"
 
 
 @dataclass(frozen=True)
@@ -250,6 +278,27 @@ class _Table:
             )
         return value
 
+    def boolean(self, name: str, default: bool) -> bool:
+        value = self.get(name)
+        if value is None:
+            return default
+        if not isinstance(value, bool):
+            raise ConfigError(self.key(name), f"{self.key(name)}: must be a boolean")
+        return value
+
+    def choice(
+        self, name: str, allowed: tuple[str, ...], default: str | None = None
+    ) -> str | None:
+        text = self.string(name)
+        if text is None:
+            return default
+        if text not in allowed:
+            opts = ", ".join(allowed)
+            raise ConfigError(
+                self.key(name), f"{self.key(name)}: must be one of {opts}"
+            )
+        return text
+
     def table(self, name: str) -> _Table:
         value = self.get(name)
         if value is None:
@@ -383,10 +432,14 @@ def _timing(table: _Table) -> Timing:
     return timing
 
 
-def _command(table: _Table) -> tuple[str, ...]:
+def _command(
+    table: _Table, *, default: tuple[str, ...] | None = None
+) -> tuple[str, ...]:
     key = table.key("command")
     value = table.get("command")
     if value is None:
+        if default is not None:
+            return default
         raise ConfigError(key, f"{key}: required")
     if not isinstance(value, list) or not 1 <= len(value) <= 100:
         raise ConfigError(key, f"{key}: must be a list of 1 to 100 strings")
@@ -407,6 +460,90 @@ def _command(table: _Table) -> tuple[str, ...]:
                 + ", {{ and }}",
             )
     return tuple(value)
+
+
+def _single_line(table: _Table, name: str, *, max_len: int = 200) -> str | None:
+    value = table.string(name)
+    if value is None:
+        return None
+    if (
+        not 1 <= len(value) <= max_len
+        or value != value.strip()
+        or any(_is_control(char) for char in value)
+    ):
+        key = table.key(name)
+        raise ConfigError(
+            key,
+            f"{key}: must be 1 to {max_len} characters on one line, without "
+            "outer whitespace or control characters",
+        )
+    return value
+
+
+def _allowed_tools(table: _Table) -> tuple[str, ...]:
+    key = table.key("allowed_tools")
+    value = table.get("allowed_tools")
+    if value is None:
+        return ()
+    if not isinstance(value, list) or len(value) > 200:
+        raise ConfigError(key, f"{key}: must be a list of at most 200 tool names")
+    for index, item in enumerate(value):
+        path = key_path(key, index)
+        if (
+            not isinstance(item, str)
+            or not 1 <= len(item) <= 4096
+            or "\x00" in item
+            or any(_is_control(char) for char in item)
+        ):
+            raise ConfigError(
+                path,
+                f"{path}: must be a non-empty string of at most 4096 characters "
+                "without control characters",
+            )
+    return tuple(value)
+
+
+def _max_budget_usd(table: _Table) -> float | None:
+    key = table.key("max_budget_usd")
+    value = table.get("max_budget_usd")
+    if value is None:
+        return None
+    if type(value) not in (int, float) or not math.isfinite(value):
+        raise ConfigError(key, f"{key}: must be a finite number")
+    budget = float(value)
+    if not 0 < budget <= _MAX_BUDGET_USD:
+        raise ConfigError(
+            key, f"{key}: must be greater than 0 and at most {_MAX_BUDGET_USD:g}"
+        )
+    return budget
+
+
+def _repos(table: _Table, base: Path) -> dict[str, Path]:
+    repos_table = table.table("repos")
+    if len(repos_table.data) > 200:
+        raise ConfigError(repos_table.path, f"{repos_table.path}: at most 200 repos")
+    repos: dict[str, Path] = {}
+    for repo_name in repos_table.data:
+        path = repos_table.key(repo_name)
+        if (
+            not 1 <= len(repo_name) <= 200
+            or "\x00" in repo_name
+            or any(_is_control(char) for char in repo_name)
+        ):
+            raise ConfigError(path, f"{path}: invalid repo key")
+        resolved = repos_table.path_value(repo_name, base)
+        if resolved is None:
+            raise ConfigError(path, f"{path}: must be a path")
+        repos[repo_name] = resolved
+    return repos
+
+
+def _base_branch(table: _Table) -> str | None:
+    branch = _single_line(table, "base_branch")
+    if branch is not None and branch.startswith("-"):
+        key = table.key("base_branch")
+        raise ConfigError(key, f"{key}: must not start with '-'")
+    return branch
 
 
 def _env(table: _Table) -> dict[str, str]:
@@ -455,7 +592,10 @@ def _profile(name: str, table: _Table, actor: str, base: Path) -> Profile:
             table.path,
             f"{table.path}: a profile name must be 1 to 100 characters on one line",
         )
-    command = _command(table)
+    adapter = table.choice("adapter", ADAPTERS, default="command")
+    assert adapter is not None
+    default_cmd = ("claude",) if adapter == "claude" else None
+    command = _command(table, default=default_cmd)
     reporter = _actor(table, "reporter")
     if reporter == actor:
         key = table.key("reporter")
@@ -467,6 +607,37 @@ def _profile(name: str, table: _Table, actor: str, base: Path) -> Profile:
     output_limit = table.integer("output_limit", 1_048_576, 1024, 1_073_741_824)
     env = _env(table)
     inherit_env = _inherit_env(table)
+    if adapter == "claude":
+        model = _single_line(table, "model")
+        effort = table.choice("effort", EFFORTS)
+        permission_mode = table.choice("permission_mode", PERMISSION_MODES)
+        allowed_tools = _allowed_tools(table)
+        max_budget_usd = _max_budget_usd(table)
+        repos_dir = table.path_value("repos_dir", base)
+        repos = _repos(table, base)
+        worktree = table.boolean("worktree", True)
+        base_branch = _base_branch(table)
+        cleanup_worktree = table.choice(
+            "cleanup_worktree", WORKTREE_CLEANUPS, default="on-done"
+        )
+        assert cleanup_worktree is not None
+    else:
+        for claude_key in _CLAUDE_ONLY_KEYS:
+            if table.has(claude_key):
+                key = table.key(claude_key)
+                raise ConfigError(
+                    key, f"{key}: only supported when adapter is 'claude'"
+                )
+        model = None
+        effort = None
+        permission_mode = None
+        allowed_tools = ()
+        max_budget_usd = None
+        repos_dir = None
+        repos = {}
+        worktree = True
+        base_branch = None
+        cleanup_worktree = "on-done"
     table.refuse_unknown()
     return Profile(
         name=name,
@@ -479,6 +650,17 @@ def _profile(name: str, table: _Table, actor: str, base: Path) -> Profile:
         output_limit=output_limit,
         env=env,
         inherit_env=inherit_env,
+        adapter=adapter,
+        model=model,
+        effort=effort,
+        permission_mode=permission_mode,
+        allowed_tools=allowed_tools,
+        max_budget_usd=max_budget_usd,
+        repos_dir=repos_dir,
+        repos=repos,
+        worktree=worktree,
+        base_branch=base_branch,
+        cleanup_worktree=cleanup_worktree,
     )
 
 
@@ -504,6 +686,15 @@ def _check_folders(settings: Settings) -> None:
             raise ConfigError(
                 key, f"{key}: {profile.workdir} is not an existing folder"
             )
+        if profile.repos_dir is not None and not profile.repos_dir.is_dir():
+            key = f"profiles.{profile.name}.repos_dir"
+            raise ConfigError(
+                key, f"{key}: {profile.repos_dir} is not an existing folder"
+            )
+        for repo_name, repo_path in profile.repos.items():
+            if not repo_path.is_dir():
+                key = f"profiles.{profile.name}.repos.{repo_name}"
+                raise ConfigError(key, f"{key}: {repo_path} is not an existing folder")
 
 
 def _read_tokens(settings: Settings) -> Secrets:
@@ -596,6 +787,37 @@ def _path_text(path: Path | None) -> str | None:
     return None if path is None else str(path)
 
 
+def _profile_json(profile: Profile) -> dict[str, Any]:
+    data: dict[str, Any] = {
+        "command": list(profile.command),
+        "reporter": profile.reporter,
+        "reporter_token_file": _path_text(profile.reporter_token_file),
+        "workdir": _path_text(profile.workdir),
+        "timeout": profile.timeout,
+        "max_parallel": profile.max_parallel,
+        "output_limit": profile.output_limit,
+        "env": dict.fromkeys(profile.env, "***"),
+        "inherit_env": list(profile.inherit_env),
+    }
+    if profile.adapter == "claude":
+        data.update(
+            {
+                "adapter": profile.adapter,
+                "model": profile.model,
+                "effort": profile.effort,
+                "permission_mode": profile.permission_mode,
+                "allowed_tools": list(profile.allowed_tools),
+                "max_budget_usd": profile.max_budget_usd,
+                "repos_dir": _path_text(profile.repos_dir),
+                "repos": {key: str(path) for key, path in profile.repos.items()},
+                "worktree": profile.worktree,
+                "base_branch": profile.base_branch,
+                "cleanup_worktree": profile.cleanup_worktree,
+            }
+        )
+    return data
+
+
 def settings_json(settings: Settings) -> dict[str, Any]:
     """The settings in effect, every default filled in, token files as paths."""
     return {
@@ -611,17 +833,6 @@ def settings_json(settings: Settings) -> dict[str, Any]:
         },
         "timing": {name: getattr(settings.timing, name) for name in _TIMING_RANGES},
         "profiles": {
-            name: {
-                "command": list(profile.command),
-                "reporter": profile.reporter,
-                "reporter_token_file": _path_text(profile.reporter_token_file),
-                "workdir": _path_text(profile.workdir),
-                "timeout": profile.timeout,
-                "max_parallel": profile.max_parallel,
-                "output_limit": profile.output_limit,
-                "env": dict.fromkeys(profile.env, "***"),
-                "inherit_env": list(profile.inherit_env),
-            }
-            for name, profile in settings.profiles.items()
+            name: _profile_json(profile) for name, profile in settings.profiles.items()
         },
     }

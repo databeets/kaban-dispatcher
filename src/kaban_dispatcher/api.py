@@ -117,12 +117,26 @@ class KabanApi:
         return self._parsed("GET", path, parse_run, await self._get(path))
 
     async def report(
-        self, board: str, card: str, run: str, actor: str, state: str, note: str | None
+        self,
+        board: str,
+        card: str,
+        run: str,
+        actor: str,
+        state: str,
+        note: str | None,
+        *,
+        cost_usd: float | None = None,
+        question: str | None = None,
     ) -> Run:
         path = self._run_path(board, card, run) + "/report"
         body: dict[str, Any] = {"actor": actor, "state": state}
-        if note is not None:
-            body["note"] = note
+        if state != "running":
+            if note is not None:
+                body["note"] = note
+            if cost_usd is not None:
+                body["cost_usd"] = cost_usd
+            if question is not None:
+                body["question"] = question
         answer = await self._send("POST", path, body, auth=True)
         return self._parsed("POST", path, parse_run, answer)
 

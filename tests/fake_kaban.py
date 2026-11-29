@@ -344,6 +344,8 @@ class FakeKaban:
         depends_on: list[str] | None = None,
         ai_budget_usd: float | None = None,
         body: str = "",
+        repo: str | None = None,
+        change: str | None = None,
     ) -> JSON:
         with self.lock:
             board = self.board(key)
@@ -360,8 +362,8 @@ class FakeKaban:
                 "impact": None,
                 "urgency": None,
                 "source": None,
-                "repo": None,
-                "change": None,
+                "repo": repo,
+                "change": change,
                 "depends_on": list(depends_on or []),
                 "ai_budget_usd": ai_budget_usd,
                 "external_ref": None,

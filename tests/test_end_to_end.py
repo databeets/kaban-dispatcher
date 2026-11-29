@@ -17,8 +17,10 @@ from typing import Any
 import pytest
 
 from tests.conftest import Folder, wait_for
-from tests.fake_kaban import W
+from tests.fake_kaban import W, workflow_w
+from tests.test_claude_adapter import write_fake_claude
 from tests.test_cli import free_port
+from tests.test_worktree import git, init_repo
 
 COMMAND = os.environ.get("KABAN_SERVER_CMD")
 pytestmark = pytest.mark.skipif(not COMMAND, reason="KABAN_SERVER_CMD is not set")
@@ -38,7 +40,7 @@ class RealServer:
         self.tokens: dict[str, str] = {}
         if identity:
             self.env["KABAN_TOKENS_FILE"] = str(folder / "tokens.json")
-            for actor in ("owner", "dispatcher", "agent:stand-in"):
+            for actor in ("owner", "dispatcher", "agent:stand-in", "agent:claude"):
                 done = subprocess.run(
                     [*shlex.split(COMMAND), "token", "add", actor],
                     env=self.env,
@@ -121,5 +123,74 @@ def test_one_card_from_claim_to_the_done_move(real: RealServer, tmp_path: Path) 
             "agent:stand-in",
             "Done.",
         )
+    finally:
+        folder.stop_all()
+
+
+def test_claude_adapter_with_worktree_and_cost(
+    real: RealServer, tmp_path: Path
+) -> None:
+    real.request(
+        "POST",
+        "/api/v1/boards",
+        {
+            "key": "build",
+            "name": "Build",
+            "actor": "owner",
+            "workflow": workflow_w(lane_work={"runner": "claude-dev"}),
+        },
+    )
+    folder = Folder(tmp_path / "F", real)
+    repo = init_repo(folder.path / "repos" / "demo")
+    fake = write_fake_claude(folder.path)
+    server: dict[str, Any] = {"url": real.url}
+    claude_profile: dict[str, Any] = {
+        "adapter": "claude",
+        "command": [str(fake)],
+        "reporter": "agent:claude",
+        "repos": {"org/demo": str(repo)},
+        "worktree": True,
+        "cleanup_worktree": "on-done",
+        "max_budget_usd": 2.0,
+        "env": {
+            "FAKE_CLAUDE_STDERR": "WARN: real server e2e stderr",
+            "FAKE_CLAUDE_COMMIT": "e2e.txt",
+            "FAKE_CLAUDE_COST": "0.123",
+            "FAKE_CLAUDE_RESULT": "Committed e2e change cleanly.",
+        },
+    }
+    if real.tokens:
+        (folder.path / "d.token").write_text(real.tokens["dispatcher"])
+        (folder.path / "c.token").write_text(real.tokens["agent:claude"])
+        server["token_file"] = "d.token"
+        claude_profile["reporter_token_file"] = "c.token"
+    folder.config(server=server, profiles={"claude-dev": claude_profile})
+    program = folder.run()
+    try:
+        program.wait_line("sweep.finished", timeout=10)
+        card = real.request(
+            "POST",
+            "/api/v1/boards/build/cards",
+            {
+                "title": "Claude E2E",
+                "actor": "owner",
+                "repo": "org/demo",
+                "change": "e2e-change",
+            },
+        )
+        card_id = card["id"]
+        path = f"/api/v1/boards/build/cards/{card_id}"
+        real.request("POST", f"{path}/move", {"lane": "work", "actor": "owner"})
+        wait_for(lambda: real.request("GET", path)["lane"] == "review", timeout=15)
+        run = real.request("GET", f"{path}/runs/r1")
+        assert run["state"] == "done"
+        assert run["ended_by"] == "dispatcher"
+        assert run["cost_usd"] == 0.123
+        assert run["note"] == "Committed e2e change cleanly."
+        worktree_dir = folder.path / "state" / "worktrees" / f"build-{card_id}-r1"
+        assert not worktree_dir.exists()
+        branch = f"kaban/build/{card_id}/e2e-change-r1"
+        assert git(repo, "branch", "--list", branch) != ""
+        assert git(repo, "show", f"{branch}:e2e.txt") == f"by {card_id}"
     finally:
         folder.stop_all()

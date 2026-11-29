@@ -11,7 +11,7 @@ from pathlib import Path
 
 from kaban_dispatcher import __version__
 from kaban_dispatcher.adapters.base import Adapter
-from kaban_dispatcher.adapters.command import CommandAdapter
+from kaban_dispatcher.adapters.router import AdapterRouter
 from kaban_dispatcher.api import KabanApi
 from kaban_dispatcher.check import run_check
 from kaban_dispatcher.config import (
@@ -101,9 +101,9 @@ def parse_args(argv: list[str]) -> Args:
     return Args(Path(config or DEFAULT_CONFIG_FILE), check=check)
 
 
-def _load(args: Args, log: Log) -> tuple[Settings, Secrets, CommandAdapter]:
+def _load(args: Args, log: Log) -> tuple[Settings, Secrets, Adapter]:
     settings, secrets = load_config(args.config)
-    adapter = CommandAdapter(log, settings.config_dir)
+    adapter: Adapter = AdapterRouter(log, settings.config_dir)
     for profile in settings.profiles.values():
         errors = adapter.check(profile)
         if errors:

@@ -311,14 +311,99 @@ def copy_output(
     os.close(read_fd)
 
 
+class _OutputSink:
+    """Thread-safe bounded writer to `output.log`, shared across pipes."""
+
+    def __init__(
+        self, output: Path, limit: int, on_truncated: Callable[[], None]
+    ) -> None:
+        self._output = output
+        self._limit = limit
+        self._on_truncated = on_truncated
+        self._lock = threading.Lock()
+        self._kept = 0
+        self._truncated = False
+        self._last = b"\n"
+
+    def write(self, chunk: bytes) -> None:
+        with self._lock:
+            if self._truncated or not chunk:
+                return
+            room = self._limit - self._kept
+            part = chunk[:room]
+            with self._output.open("ab") as file:
+                if part:
+                    file.write(part)
+                    file.flush()
+                    self._kept += len(part)
+                    self._last = part[-1:]
+                if len(chunk) > room:
+                    self._truncated = True
+                    prefix = b"" if self._last == b"\n" else b"\n"
+                    file.write(prefix + truncation_line(self._limit))
+                    file.flush()
+                    self._on_truncated()
+
+
+def _copy_to_sink(read_fd: int, sink: _OutputSink) -> None:
+    try:
+        while True:
+            try:
+                chunk = os.read(read_fd, _CHUNK)
+            except OSError:
+                break
+            if not chunk:
+                break
+            sink.write(chunk)
+    finally:
+        os.close(read_fd)
+
+
+def _copy_stdout_and_sink(
+    read_fd: int, stdout_file: Path, stdout_limit: int, sink: _OutputSink
+) -> None:
+    kept = 0
+    fd = os.open(
+        stdout_file, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600
+    )
+    try:
+        os.fchmod(fd, 0o600)
+        while True:
+            try:
+                chunk = os.read(read_fd, _CHUNK)
+            except OSError:
+                break
+            if not chunk:
+                break
+            if kept < stdout_limit:
+                part = chunk[: stdout_limit - kept]
+                if part:
+                    view = memoryview(part)
+                    while view:
+                        written = os.write(fd, view)
+                        view = view[written:]
+                    kept += len(part)
+            sink.write(chunk)
+    finally:
+        os.close(fd)
+        os.close(read_fd)
+
+
 class Process:
     """A command started as the leader of a new process group."""
 
-    def __init__(self, proc: asyncio.subprocess.Process, started: float) -> None:
+    def __init__(
+        self,
+        proc: asyncio.subprocess.Process,
+        started: float,
+        output_done: tuple[threading.Event, ...] | None = None,
+    ) -> None:
         self._proc = proc
         self._started = started
         self.pid: int = proc.pid
-        self._output_done = threading.Event()
+        self._output_done: tuple[threading.Event, ...] = (
+            output_done if output_done is not None else (threading.Event(),)
+        )
 
     @classmethod
     async def start(
@@ -331,6 +416,9 @@ class Process:
         on_truncated: Callable[[], None],
         on_started: Callable[[int], None] = lambda pid: None,
         on_cancelled: Callable[[int], None] = lambda pid: None,
+        *,
+        stdout_file: Path | None = None,
+        stdout_limit: int | None = None,
     ) -> Process:
         """Start the command; raise `OSError` when it cannot start.
 
@@ -339,15 +427,26 @@ class Process:
         without the process being ended: the spawn is shielded from cancellation,
         and what follows it does not wait for anything.
         """
-        read_fd, write_fd = os.pipe()
+        if stdout_file is None:
+            read_fd, write_fd = os.pipe()
+            out_read: int | None = None
+            out_write: int | None = None
+            stdout_fd = write_fd
+            stderr_fd = write_fd
+        else:
+            out_read, out_write = os.pipe()
+            read_fd, write_fd = os.pipe()
+            stdout_fd = out_write
+            stderr_fd = write_fd
+
         spawn = asyncio.ensure_future(
             asyncio.create_subprocess_exec(
                 *argv,
                 cwd=cwd,
                 env=dict(env),
                 stdin=asyncio.subprocess.DEVNULL,
-                stdout=write_fd,
-                stderr=write_fd,
+                stdout=stdout_fd,
+                stderr=stderr_fd,
                 start_new_session=True,
             )
         )
@@ -358,31 +457,62 @@ class Process:
             except asyncio.CancelledError:
                 cancelled = True  # let the spawn finish, then end what it started
         os.close(write_fd)
+        if out_write is not None:
+            os.close(out_write)
         try:
             proc = spawn.result()
         except BaseException:
             os.close(read_fd)
+            if out_read is not None:
+                os.close(out_read)
             if cancelled:
                 raise asyncio.CancelledError() from None
             raise
         try:
             if cancelled:
                 raise asyncio.CancelledError()
-            process = cls(proc, time.monotonic())
-            on_started(proc.pid)
+            if stdout_file is None:
+                single_done = threading.Event()
+                process = cls(proc, time.monotonic(), (single_done,))
+                on_started(proc.pid)
 
-            def reader() -> None:
-                try:
-                    copy_output(read_fd, output, output_limit, on_truncated)
-                finally:
-                    process._output_done.set()
+                def reader() -> None:
+                    try:
+                        copy_output(read_fd, output, output_limit, on_truncated)
+                    finally:
+                        single_done.set()
 
-            threading.Thread(target=reader, daemon=True).start()
+                threading.Thread(target=reader, daemon=True).start()
+            else:
+                assert out_read is not None
+                out_done = threading.Event()
+                err_done = threading.Event()
+                process = cls(proc, time.monotonic(), (out_done, err_done))
+                on_started(proc.pid)
+                sink = _OutputSink(output, output_limit, on_truncated)
+                cap = output_limit if stdout_limit is None else stdout_limit
+
+                def out_reader() -> None:
+                    try:
+                        _copy_stdout_and_sink(out_read, stdout_file, cap, sink)
+                    finally:
+                        out_done.set()
+
+                def err_reader() -> None:
+                    try:
+                        _copy_to_sink(read_fd, sink)
+                    finally:
+                        err_done.set()
+
+                threading.Thread(target=out_reader, daemon=True).start()
+                threading.Thread(target=err_reader, daemon=True).start()
             return process
         except BaseException:
             with contextlib.suppress(ProcessLookupError, PermissionError):
                 os.killpg(proc.pid, signal.SIGKILL)
             os.close(read_fd)
+            if out_read is not None:
+                os.close(out_read)
             if cancelled:
                 on_cancelled(proc.pid)
             raise
@@ -408,5 +538,8 @@ class Process:
     async def wait_output(self, timeout: float) -> None:
         """Wait, at most `timeout` seconds, for the output pipe to reach its end."""
         deadline = time.monotonic() + timeout
-        while not self._output_done.is_set() and time.monotonic() < deadline:
+        while (
+            not all(ev.is_set() for ev in self._output_done)
+            and time.monotonic() < deadline
+        ):
             await asyncio.sleep(0.02)

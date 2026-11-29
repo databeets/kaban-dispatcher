@@ -3,7 +3,7 @@
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Protocol
+from typing import Any, Protocol, runtime_checkable
 
 from kaban_dispatcher.config import ConfigError, Profile
 
@@ -15,6 +15,9 @@ class ExitInfo:
     exit_status: int | None
     signal: str | None
     seconds: float
+    reported_state: str | None = None
+    reported_note: str | None = None
+    cost_usd: float | None = None
 
 
 @dataclass(frozen=True)
@@ -60,6 +63,7 @@ class RunContext:
     reporter_token: str | None
     process_record: Path | None = None  # where the started process is recorded
     max_seconds: float = 0  # the profile's timeout plus kill_grace, for the record
+    state_dir: Path | None = None  # dispatcher state_dir (for worktrees, etc.)
 
     @property
     def skill_file(self) -> Path:
@@ -87,6 +91,13 @@ class Handle(Protocol):
     def alive(self) -> bool:
         """Whether any process the harness started is left."""
         ...
+
+
+@runtime_checkable
+class CleanupHandle(Protocol):
+    """Optional post-settlement cleanup supported by handles (e.g. git worktrees)."""
+
+    async def cleanup(self, final_state: str | None) -> None: ...
 
 
 class Adapter(Protocol):

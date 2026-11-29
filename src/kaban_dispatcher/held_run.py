@@ -8,7 +8,13 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from kaban_dispatcher.adapters.base import ExitInfo, Handle, RunContext, StartFailed
+from kaban_dispatcher.adapters.base import (
+    CleanupHandle,
+    ExitInfo,
+    Handle,
+    RunContext,
+    StartFailed,
+)
 from kaban_dispatcher.config import Profile
 from kaban_dispatcher.errors import ReadRefused, Refused, TokenRefused, Transient
 from kaban_dispatcher.model import Run
@@ -82,16 +88,37 @@ INTERNAL = Cause(
 )
 
 
-async def report_failed(
+@dataclass(frozen=True)
+class OutcomeReport:
+    """An outcome the dispatcher should submit if the run is still open."""
+
+    state: str
+    reason: str
+    note: str | None
+    cost_usd: float | None = None
+    question: str | None = None
+
+
+def _from_cause(cause: Cause, *, cost_usd: float | None = None) -> OutcomeReport:
+    return OutcomeReport(
+        state="failed", reason=cause.reason, note=cause.note, cost_usd=cost_usd
+    )
+
+
+async def report_outcome(
     services: Services,
     board: str,
     card: str,
     run_id: str,
-    cause: Cause,
+    state: str,
+    reason: str,
+    note: str | None,
     *,
     read_first: bool,
+    cost_usd: float | None = None,
+    question: str | None = None,
 ) -> Run | None:
-    """Report an open run `failed`, or take the outcome it already has.
+    """Report an open run's outcome, or take the outcome it already has.
 
     Returns the run once it has ended, or None when it cannot be reported (a refusal
     other than `run-ended`, or a board or card that is gone).
@@ -109,13 +136,22 @@ async def report_failed(
                 return run
         try:
             reported = await services.retry(
-                lambda: api.report(board, card, run_id, actor, "failed", cause.note),
+                lambda: api.report(
+                    board,
+                    card,
+                    run_id,
+                    actor,
+                    state,
+                    note,
+                    cost_usd=cost_usd,
+                    question=question,
+                ),
                 **where,
             )
         except Refused as error:
             services.log.emit(
                 "report.refused",
-                f"the failed report was refused with {error.status}",
+                f"the {state} report was refused with {error.status}",
                 level="info" if error.reason == "run-ended" else "warn",
                 status=error.status,
                 reason=error.reason,
@@ -127,12 +163,34 @@ async def report_failed(
             continue
         services.log.emit(
             "run.reported",
-            f"reported the run failed ({cause.reason})",
-            state="failed",
-            reason=cause.reason,
+            f"reported the run {state} ({reason})",
+            state=state,
+            reason=reason,
             **where,
         )
         return reported
+
+
+async def report_failed(
+    services: Services,
+    board: str,
+    card: str,
+    run_id: str,
+    cause: Cause,
+    *,
+    read_first: bool,
+) -> Run | None:
+    """Report an open run `failed`, or take the outcome it already has."""
+    return await report_outcome(
+        services,
+        board,
+        card,
+        run_id,
+        "failed",
+        cause.reason,
+        cause.note,
+        read_first=read_first,
+    )
 
 
 async def first_of(*waits: asyncio.Future[Any], timeout: float | None) -> None:
@@ -165,6 +223,8 @@ class HeldRun:
         self.handle: Handle | None = None
         self.last_state: str | None = None
         self._confirmed_ended = False
+        self._final_state: str | None = None
+        self._cleaned_up = False
         self._on_done = on_done
 
     def mark_ended(self, state: str | None = None, *, confirmed: bool = False) -> None:
@@ -183,6 +243,26 @@ class HeldRun:
     def _where(self) -> dict[str, str]:
         return {"board": self.board, "card": self.card, "run": self.run_id}
 
+    async def _cleanup_handle(self, final_state: str | None) -> None:
+        """Run optional handle cleanup once after the process has exited."""
+        if self._cleaned_up:
+            return
+        handle = self.handle
+        if handle is None or handle.alive():
+            return
+        self._cleaned_up = True
+        if isinstance(handle, CleanupHandle):
+            try:
+                await handle.cleanup(final_state)
+            except Exception as error:
+                self.services.log.emit(
+                    "run.internal-error",
+                    "internal error while cleaning up the run",
+                    error_type=type(error).__name__,
+                    error=str(error),
+                    **self._where(),
+                )
+
     async def life(self) -> None:
         try:
             await self._life()
@@ -200,6 +280,7 @@ class HeldRun:
             )
             await self._give_up(INTERNAL, read_first=True)
         finally:
+            await self._cleanup_handle(self._final_state)
             self._forget_record()
             self._on_done(self)
 
@@ -236,6 +317,7 @@ class HeldRun:
                     await asyncio.gather(exit_task, return_exceptions=True)
             if self.board_gone:
                 self.settled = True
+                self._final_state = self.last_state
                 return
             try:
                 final = await report_failed(
@@ -249,6 +331,8 @@ class HeldRun:
             except ReadRefused:
                 final = None
             self.settled = True
+            self._final_state = final.state if final is not None else self.last_state
+            await self._cleanup_handle(self._final_state)
             if final is not None:
                 ended = ended_from_run(final)
                 log_run_ended(services, ended)
@@ -266,7 +350,7 @@ class HeldRun:
 
     async def _life(self) -> None:
         services = self.services
-        cause: Cause | None = None
+        report: OutcomeReport | None = None
         card_json = await self._read_card()
         if card_json is None:
             self.board_gone = True
@@ -288,18 +372,19 @@ class HeldRun:
                 )
             except OSError as error:
                 reason = error.strerror or str(error)
-                cause = cause_start_failed(reason[:200])
+                report = _from_cause(cause_start_failed(reason[:200]))
                 services.log.emit(
                     "command.start-failed",
                     f"the run folder could not be written ({reason[:200]})",
                     **self._where(),
                 )
             else:
-                cause = await self._start_and_watch(card_json, run_dir)
+                report = await self._start_and_watch(card_json, run_dir)
         elif card_json is not None:
-            cause = STOPPED
+            report = _from_cause(STOPPED)
         if self.board_gone:
             self.settled = True
+            self._final_state = self.last_state
             services.log.emit(
                 "move.skipped",
                 "the board was deleted; no report and no move",
@@ -308,21 +393,34 @@ class HeldRun:
                 **self._where(),
             )
             return
-        if cause is None:
+        if report is None:
             final = await services.read(
                 lambda: services.api.run(self.board, self.card, self.run_id),
                 **self._where(),
             )
             self.settled = True
             if final is None or final.open:
+                self._final_state = self.last_state
                 return
         else:
-            final = await report_failed(
-                services, self.board, self.card, self.run_id, cause, read_first=True
+            final = await report_outcome(
+                services,
+                self.board,
+                self.card,
+                self.run_id,
+                report.state,
+                report.reason,
+                report.note,
+                read_first=True,
+                cost_usd=report.cost_usd,
+                question=report.question,
             )
             self.settled = True  # a refused report was logged; it is not retried
             if final is None:
+                self._final_state = self.last_state
                 return
+        self._final_state = final.state
+        await self._cleanup_handle(self._final_state)
         ended = ended_from_run(final)
         log_run_ended(services, ended)
         await outcome_move(services, ended, lambda: self.board_gone)
@@ -336,7 +434,7 @@ class HeldRun:
 
     async def _start_and_watch(
         self, card_json: dict[str, Any], run_dir: Any
-    ) -> Cause | None:
+    ) -> OutcomeReport | None:
         services = self.services
         ctx = RunContext(
             board=self.board,
@@ -354,6 +452,7 @@ class HeldRun:
             reporter_token=services.secrets.reporter_tokens.get(self.profile.name),
             process_record=self.record_path(),
             max_seconds=self.profile.timeout + services.settings.timing.kill_grace,
+            state_dir=services.settings.state_dir,
         )
         try:
             handle = await services.adapter.start(ctx)
@@ -363,7 +462,7 @@ class HeldRun:
                 f"the command could not be started ({error.reason})",
                 **self._where(),
             )
-            return cause_start_failed(error.reason)
+            return _from_cause(cause_start_failed(error.reason))
         self.handle = handle
         running = asyncio.create_task(self._mark_running())
         try:
@@ -381,12 +480,19 @@ class HeldRun:
         if not running.cancelled():
             running.result()
         if why == "dispatcher-stopping":
-            return STOPPED
+            return _from_cause(STOPPED)
         if why == "timeout":
-            return cause_timeout(self.profile.timeout)
+            return _from_cause(cause_timeout(self.profile.timeout))
         if why == "run-ended":
             return None
-        return cause_of_exit(info)
+        if info.reported_state is not None:
+            return OutcomeReport(
+                state=info.reported_state,
+                reason="adapter-result",
+                note=info.reported_note,
+                cost_usd=info.cost_usd,
+            )
+        return _from_cause(cause_of_exit(info), cost_usd=info.cost_usd)
 
     async def _mark_running(self) -> None:
         services = self.services

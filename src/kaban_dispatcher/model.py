@@ -139,6 +139,8 @@ class Card:
     depends_on: tuple[str, ...]
     run: RunSummary | None
     ai_budget_usd: float | None
+    repo: str | None = None
+    change: str | None = None
 
     @property
     def number(self) -> int:
@@ -159,6 +161,12 @@ def parse_card(value: Any) -> Card:
     budget = data.get("ai_budget_usd")
     if type(budget) not in (int, float):
         budget = None
+    repo = data.get("repo")
+    if not isinstance(repo, str):
+        repo = None
+    change = data.get("change")
+    if not isinstance(change, str):
+        change = None
     return Card(
         id=_string(data, "id", "card"),
         board=_string(data, "board", "card"),
@@ -167,6 +175,8 @@ def parse_card(value: Any) -> Card:
         depends_on=tuple(depends_on),
         run=None if run_value is None else parse_run_summary(run_value),
         ai_budget_usd=budget,
+        repo=repo,
+        change=change,
     )
 
 

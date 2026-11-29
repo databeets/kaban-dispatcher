@@ -184,7 +184,7 @@ One JSON object per line on standard error, also appended to `log_file` when set
 | `output.truncated` | info | `limit` |
 | `command.ended` | info | `exit_status`, `signal`, `seconds` |
 | `run.ended` | info | `state`, `end_reason`, `ended_by` |
-| `run.reported` | info | `state`, `reason` (`no-outcome`, `signal`, `timeout`, `start-failed`, `stopped`, `restarted`, `lost`, `internal-error`, `read-refused`) |
+| `run.reported` | info | `state`, `reason` (`adapter-result`, `no-outcome`, `signal`, `timeout`, `start-failed`, `stopped`, `restarted`, `lost`, `internal-error`, `read-refused`) |
 | `run.internal-error` | error | `error_type`, `error` |
 | `report.refused` | info for `run-ended`, else warn | `status`, `reason` |
 | `run.unreported` | error | |
@@ -197,7 +197,47 @@ One JSON object per line on standard error, also appended to `log_file` when set
 | `claim.given-up` | warn | `lane`, `lane_revision` |
 | `log.file-failed` | error | `path` |
 
-## Example profile for a real harness (untested)
+## Headless Claude Code adapter
+
+A profile may set `adapter = "claude"` (default is `"command"`). In `"claude"` mode:
+
+- `command` is optional and defaults to `["claude"]` (it may still be overridden with a custom wrapper or executable).
+- The dispatcher runs Claude non-interactively with `-p`, `--output-format json`, `--no-session-persistence`, `--add-dir <run_dir>`, and `--append-system-prompt`, saving stdout to `<run_dir>/claude-result.json` while keeping combined stdout/stderr logs in `<run_dir>/output.log`.
+- Optional Claude profile keys (rejected on `adapter = "command"` profiles):
+  - `model`: passed to `--model`.
+  - `effort`: `low`, `medium`, `high`, `xhigh`, or `max` (`--effort`).
+  - `permission_mode`: `acceptEdits`, `auto`, `bypassPermissions`, `dontAsk`, or `plan` (`--permission-mode`).
+  - `allowed_tools`: list of tool patterns passed via `--allowedTools`.
+  - `max_budget_usd`: fallback USD cap (`> 0`, `<= 100000`) when a card has no `ai_budget_usd` (`--max-budget-usd`).
+  - `repos_dir`: base folder for safely resolving a card's `repo` (`owner/name` or `name`, rejecting path traversal).
+  - `repos`: optional `[profiles.<name>.repos]` map from a card's `repo` string to a local git repository path.
+  - `worktree`: boolean (default `true`); when a git repository is resolved, creates an isolated git worktree under `<state_dir>/worktrees/<board>-<card>-<run>` on branch `kaban/<board>/<card>/<run>` (or `kaban/<board>/<card>/<change>-<run>` when the card names a `change`) and writes `<run_dir>/worktree.json`.
+  - `base_branch`: base ref for new worktrees (default `"HEAD"`).
+  - `cleanup_worktree`: `"on-done"` (default; removes the checked-out worktree directory when the run ends `done` and `git status --porcelain` is clean, keeping the branch), `"always"` (removes the worktree directory on any end, keeping branches with commits), or `"never"`.
+- If the agent already reported a terminal outcome itself (such as `needs-input` with a `question`, or `done`), the dispatcher respects that report. Otherwise it parses `<run_dir>/claude-result.json`, reports `done` or `failed` along with `total_cost_usd` (`cost_usd`), and moves the card per workflow `outcomes`.
+
+```toml
+[profiles.claude-coder]
+adapter = "claude"
+reporter = "agent:claude-coder"
+reporter_token_file = "claude-coder.token"
+model = "claude-sonnet-4-6"
+effort = "high"
+permission_mode = "acceptEdits"
+allowed_tools = ["Read", "Edit", "Write", "Bash(git *)"]
+max_budget_usd = 5.0
+repos_dir = "../repos"
+worktree = true
+base_branch = "HEAD"
+cleanup_worktree = "on-done"
+timeout = 3600
+max_parallel = 2
+
+[profiles.claude-coder.repos]
+"org/project" = "../repos/project"
+```
+
+## Example profile for a generic command harness
 
 Not exercised by any test. The program and option names are placeholders for whichever coding agent is set up to run headless:
 
