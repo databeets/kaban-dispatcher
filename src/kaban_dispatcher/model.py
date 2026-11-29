@@ -1,0 +1,247 @@
+"""Small parsed views of the server's JSON: only the keys the dispatcher reads."""
+
+import json
+import re
+from collections.abc import Mapping
+from dataclasses import dataclass
+from typing import Any
+
+from kaban_dispatcher.errors import Malformed
+
+OPEN_STATES = ("claimed", "running")
+OUTCOMES = ("done", "needs-input", "failed")
+_CARD_NUMBER = re.compile(r"[a-z]+-([0-9]+)")
+
+
+def _object(value: Any, what: str) -> dict[str, Any]:
+    if not isinstance(value, dict):
+        raise Malformed(f"{what} is not an object")
+    return value
+
+
+def _string(data: Mapping[str, Any], key: str, what: str) -> str:
+    value = data.get(key)
+    if not isinstance(value, str):
+        raise Malformed(f"{what} has no string {key}")
+    return value
+
+
+def _optional_string(data: Mapping[str, Any], key: str, what: str) -> str | None:
+    if key not in data:
+        raise Malformed(f"{what} has no {key}")
+    value = data[key]
+    if value is not None and not isinstance(value, str):
+        raise Malformed(f"{what} has a {key} that is not a string")
+    return value
+
+
+def _integer(data: Mapping[str, Any], key: str, what: str) -> int:
+    value = data.get(key)
+    if type(value) is not int:
+        raise Malformed(f"{what} has no integer {key}")
+    return value
+
+
+@dataclass(frozen=True)
+class Lane:
+    slug: str
+    kind: str
+    skill: str | None
+    runner: str | None
+
+
+@dataclass(frozen=True)
+class Workflow:
+    lanes: Mapping[str, Lane]
+    dispatchers: tuple[str, ...]
+    outcomes: Mapping[str, Mapping[str, str | None]]
+    fingerprint: str
+
+    def lane_kind(self, slug: str) -> str | None:
+        lane = self.lanes.get(slug)
+        return None if lane is None else lane.kind
+
+    def target(self, lane: str, outcome: str) -> str | None:
+        return self.outcomes.get(lane, {}).get(outcome)
+
+
+def parse_workflow(value: Any) -> Workflow:
+    data = _object(value, "workflow")
+    lanes_value = data.get("lanes")
+    if not isinstance(lanes_value, list):
+        raise Malformed("workflow has no lanes list")
+    lanes: dict[str, Lane] = {}
+    for item in lanes_value:
+        lane = _object(item, "lane")
+        slug = _string(lane, "slug", "lane")
+        lanes[slug] = Lane(
+            slug=slug,
+            kind=_string(lane, "kind", "lane"),
+            skill=_optional_string(lane, "skill", "lane"),
+            runner=_optional_string(lane, "runner", "lane"),
+        )
+    actors = _object(data.get("actors"), "workflow actors")
+    dispatchers = actors.get("dispatcher")
+    if not isinstance(dispatchers, list) or not all(
+        isinstance(name, str) for name in dispatchers
+    ):
+        raise Malformed("workflow has no actors.dispatcher list")
+    outcomes_value = _object(data.get("outcomes", {}), "workflow outcomes")
+    outcomes: dict[str, dict[str, str | None]] = {}
+    for lane_slug, targets_value in outcomes_value.items():
+        targets = _object(targets_value, "outcome targets")
+        outcomes[lane_slug] = {
+            outcome: target if isinstance(target, str) else None
+            for outcome, target in targets.items()
+        }
+    return Workflow(
+        lanes=lanes,
+        dispatchers=tuple(dispatchers),
+        outcomes=outcomes,
+        fingerprint=json.dumps(data, sort_keys=True),
+    )
+
+
+@dataclass(frozen=True)
+class RunSummary:
+    """The run of a card's current visit, as a card shows it."""
+
+    id: str
+    state: str
+    runner: str | None
+    claimed_by: str
+    claimed: str
+    started: str | None = None
+
+    @property
+    def open(self) -> bool:
+        return self.state in OPEN_STATES
+
+
+def parse_run_summary(value: Any) -> RunSummary:
+    data = _object(value, "run")
+    return RunSummary(
+        id=_string(data, "id", "run"),
+        state=_string(data, "state", "run"),
+        runner=_optional_string(data, "runner", "run"),
+        claimed_by=_string(data, "claimed_by", "run"),
+        claimed=_string(data, "claimed", "run"),
+        started=data.get("started") if isinstance(data.get("started"), str) else None,
+    )
+
+
+@dataclass(frozen=True)
+class Card:
+    id: str
+    board: str
+    lane: str
+    lane_revision: int
+    depends_on: tuple[str, ...]
+    run: RunSummary | None
+    ai_budget_usd: float | None
+
+    @property
+    def number(self) -> int:
+        found = _CARD_NUMBER.fullmatch(self.id)
+        return int(found.group(1)) if found else 0
+
+
+def parse_card(value: Any) -> Card:
+    data = _object(value, "card")
+    depends_on = data.get("depends_on")
+    if not isinstance(depends_on, list) or not all(
+        isinstance(item, str) for item in depends_on
+    ):
+        raise Malformed("card has no depends_on list")
+    if "run" not in data:
+        raise Malformed("card has no run")
+    run_value = data["run"]
+    budget = data.get("ai_budget_usd")
+    if type(budget) not in (int, float):
+        budget = None
+    return Card(
+        id=_string(data, "id", "card"),
+        board=_string(data, "board", "card"),
+        lane=_string(data, "lane", "card"),
+        lane_revision=_integer(data, "lane_revision", "card"),
+        depends_on=tuple(depends_on),
+        run=None if run_value is None else parse_run_summary(run_value),
+        ai_budget_usd=budget,
+    )
+
+
+def parse_card_list(value: Any) -> list[Card]:
+    data = _object(value, "card list")
+    cards = data.get("cards")
+    if not isinstance(cards, list):
+        raise Malformed("card list has no cards")
+    return sorted((parse_card(card) for card in cards), key=lambda card: card.number)
+
+
+def parse_board_keys(value: Any) -> list[str]:
+    data = _object(value, "board list")
+    boards = data.get("boards")
+    if not isinstance(boards, list):
+        raise Malformed("board list has no boards")
+    return sorted(_string(_object(board, "board"), "key", "board") for board in boards)
+
+
+@dataclass(frozen=True)
+class Run:
+    """A whole run, as `GET .../runs/<run>`, a claim or a report answers it."""
+
+    id: str
+    board: str
+    card: str
+    lane: str
+    lane_revision: int
+    state: str
+    skill: str | None
+    runner: str | None
+    claimed_by: str
+    claimed: str
+    end_reason: str | None
+    ended_by: str | None
+    raw: Mapping[str, Any]
+
+    @property
+    def open(self) -> bool:
+        return self.state in OPEN_STATES
+
+
+def parse_run(value: Any) -> Run:
+    data = _object(value, "run")
+    return Run(
+        id=_string(data, "id", "run"),
+        board=_string(data, "board", "run"),
+        card=_string(data, "card", "run"),
+        lane=_string(data, "lane", "run"),
+        lane_revision=_integer(data, "lane_revision", "run"),
+        state=_string(data, "state", "run"),
+        skill=_optional_string(data, "skill", "run"),
+        runner=_optional_string(data, "runner", "run"),
+        claimed_by=_string(data, "claimed_by", "run"),
+        claimed=_string(data, "claimed", "run"),
+        end_reason=_optional_string(data, "end_reason", "run"),
+        ended_by=_optional_string(data, "ended_by", "run"),
+        raw=data,
+    )
+
+
+@dataclass(frozen=True)
+class Identity:
+    identity: bool
+    actor: str | None
+
+
+def parse_identity(value: Any) -> Identity:
+    data = _object(value, "whoami")
+    identity = data.get("identity")
+    if not isinstance(identity, bool):
+        raise Malformed("whoami has no identity")
+    actor = data.get("actor")
+    if actor is not None and not isinstance(actor, str):
+        raise Malformed("whoami has an actor that is not a string")
+    if identity and actor is None:
+        raise Malformed("whoami has identity but no actor")
+    return Identity(identity=identity, actor=actor)

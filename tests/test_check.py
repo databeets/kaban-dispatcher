@@ -1,0 +1,104 @@
+"""`--check`: findings, exit statuses, and nothing written anywhere."""
+
+import time
+from pathlib import Path
+from typing import Any
+
+from tests.conftest import Folder
+from tests.fake_kaban import FakeKaban
+from tests.test_cli import free_port
+from tests.test_start import Tokens
+
+
+def check(folder: Folder, **config: Any) -> tuple[int, list[dict[str, object]]]:
+    folder.config(**config)
+    program = folder.run("--check")
+    status = program.wait(timeout=10)
+    return status, program.lines()
+
+
+def findings(lines: list[dict[str, object]], event: str) -> list[dict[str, object]]:
+    return [line for line in lines if line["event"] == event]
+
+
+def test_a_clean_check(build: FakeKaban, folder: Folder) -> None:
+    card = build.card_in("build", "work")
+    began = time.monotonic()
+    status, lines = check(folder)
+    assert status == 0 and time.monotonic() - began < 5
+    assert build.seen("POST") == []
+    assert build.runs("build", card) == []
+    assert folder.standin.starts() == []
+    assert not (folder.path / "state").exists()
+    (ok,) = [line for line in findings(lines, "check.ok") if line["board"] == "build"]
+    assert ok["subject"] == "board"
+    for line in lines[1:-1]:
+        event = str(line["event"])
+        assert event.startswith("check.") or event == "server.reachable", event
+    assert (lines[0]["event"], lines[-1]["event"]) == (
+        "dispatcher.started",
+        "dispatcher.stopped",
+    )
+
+
+def test_a_served_lane_whose_skill_is_missing(build: FakeKaban, folder: Folder) -> None:
+    (folder.path / "skills" / "do-work.md").unlink()
+    status, lines = check(folder)
+    assert status == 6
+    (problem,) = findings(lines, "check.problem")
+    assert (problem["board"], problem["lane"], problem["reason"]) == (
+        "build",
+        "work",
+        "skill-missing",
+    )
+
+
+def test_not_a_dispatcher_where_a_lane_is_served(
+    build: FakeKaban, folder: Folder
+) -> None:
+    status, lines = check(folder, actor="dispatcher-3")
+    assert status == 6
+    (problem,) = findings(lines, "check.problem")
+    assert (problem["board"], problem["reason"]) == ("build", "not-dispatcher")
+
+
+def test_a_named_board_that_does_not_exist(build: FakeKaban, folder: Folder) -> None:
+    status, lines = check(folder, boards=["build", "nosuch"])
+    assert status == 0
+    notes = findings(lines, "check.note")
+    assert [(n["board"], n["reason"]) for n in notes] == [("nosuch", "board-missing")]
+    assert findings(lines, "check.problem") == []
+
+
+def test_an_unused_profile_is_only_noted(build: FakeKaban, folder: Folder) -> None:
+    unused = {
+        "command": [str(folder.standin.path)],
+        "reporter": "agent:unused",
+    }
+    status, lines = check(folder, profiles={"unused": unused})
+    assert status == 0
+    notes = findings(lines, "check.note")
+    assert [(n["profile"], n["reason"]) for n in notes] == [
+        ("unused", "profile-unused")
+    ]
+
+
+def test_check_with_the_server_down(folder: Folder) -> None:
+    began = time.monotonic()
+    status, _lines = check(folder, server={"url": f"http://127.0.0.1:{free_port()}"})
+    assert status == 4
+    assert time.monotonic() - began < 2 + 2
+
+
+def test_check_with_a_refused_token(tmp_path: Path) -> None:
+    tokens = Tokens()
+    kaban = FakeKaban(tokens={tokens.owner: "owner"}).start()
+    kaban.create_board("build")
+    folder = Folder(tmp_path / "F", kaban)
+    try:
+        status, lines = check(folder)
+        assert status == 5
+        assert findings(lines, "token.refused")
+        assert kaban.seen("POST") == []
+    finally:
+        kaban.stop()
