@@ -3,15 +3,17 @@
 from collections.abc import Mapping
 from pathlib import Path
 
+from kaban_dispatcher.adapters.antigravity import AntigravityAdapter
 from kaban_dispatcher.adapters.base import Adapter, Handle, Leftover, RunContext
 from kaban_dispatcher.adapters.claude import ClaudeAdapter
 from kaban_dispatcher.adapters.command import CommandAdapter
 from kaban_dispatcher.config import ConfigError, Profile
 from kaban_dispatcher.log import Log
+from kaban_dispatcher.worktree import WorktreeManager
 
 
 class AdapterRouter:
-    """Routes profile operations to `CommandAdapter` or `ClaudeAdapter`."""
+    """Routes profile operations to the profile's configured adapter."""
 
     def __init__(
         self,
@@ -19,11 +21,16 @@ class AdapterRouter:
         config_dir: Path,
         base_env: Mapping[str, str] | None = None,
     ) -> None:
+        worktrees = WorktreeManager()
         self._command = CommandAdapter(log, config_dir, base_env)
-        self._claude = ClaudeAdapter(log, config_dir, base_env)
+        self._claude = ClaudeAdapter(log, config_dir, base_env, worktrees=worktrees)
+        self._antigravity = AntigravityAdapter(
+            log, config_dir, base_env, worktrees=worktrees
+        )
         self._adapters: dict[str, Adapter] = {
             "command": self._command,
             "claude": self._claude,
+            "antigravity": self._antigravity,
         }
 
     def _for(self, profile: Profile) -> Adapter:

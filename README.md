@@ -237,6 +237,46 @@ max_parallel = 2
 "org/project" = "../repos/project"
 ```
 
+## Headless Antigravity adapter
+
+A profile may set `adapter = "antigravity"` (default is `"command"`). In `"antigravity"` mode:
+
+- `command` is optional and defaults to `["agy"]` (it may still be overridden with a custom wrapper or executable).
+- The dispatcher runs `agy` non-interactively with `-p` (combining operational/worktree instructions with the card/skill prompt), `--output-format json`, and `--add-dir <run_dir>`, saving stdout to `<run_dir>/antigravity-result.json` while keeping combined stdout/stderr logs in `<run_dir>/output.log`.
+- Optional Antigravity profile keys (rejected on `adapter = "command"` profiles; `mode`, `sandbox`, and `skip_permissions` are also rejected on `adapter = "claude"`, while Claude-only keys `permission_mode`, `allowed_tools`, and `max_budget_usd` are rejected on `adapter = "antigravity"`):
+  - `model`: passed to `--model`.
+  - `effort`: `low`, `medium`, `high`, `xhigh`, or `max` (`--effort`).
+  - `mode`: `accept-edits`, `auto`, or `plan` (`--mode`).
+  - `sandbox`: boolean (default `false`); passes `--sandbox` when `true`.
+  - `skip_permissions`: boolean (default `false`); passes `--dangerously-skip-permissions` when `true`.
+  - `repos_dir`: base folder for safely resolving a card's `repo` (`owner/name` or `name`, rejecting path traversal).
+  - `repos`: optional `[profiles.<name>.repos]` map from a card's `repo` string to a local git repository path.
+  - `worktree`: boolean (default `true`); creates an isolated git worktree and writes `<run_dir>/worktree.json` using the same layout and branch rules as the Claude adapter.
+  - `base_branch`: base ref for new worktrees (default `"HEAD"`).
+  - `cleanup_worktree`: `"on-done"` (default), `"always"`, or `"never"`.
+- If the agent already reported a terminal outcome itself (such as `needs-input` with a `question`, or `done`), the dispatcher respects that report. Otherwise it parses `<run_dir>/antigravity-result.json`: exit status `0` with `"status": "SUCCESS"` reports `done` with the sanitized `response`; any non-zero exit or non-`SUCCESS` status reports `failed` with the sanitized `error` (or `response`), falling back to the standard exit cause when stdout holds no valid JSON result.
+
+```toml
+[profiles.agy-coder]
+adapter = "antigravity"
+reporter = "agent:agy-coder"
+reporter_token_file = "agy-coder.token"
+model = "gemini-3-pro"
+effort = "high"
+mode = "auto"
+sandbox = false
+skip_permissions = false
+repos_dir = "../repos"
+worktree = true
+base_branch = "HEAD"
+cleanup_worktree = "on-done"
+timeout = 3600
+max_parallel = 2
+
+[profiles.agy-coder.repos]
+"org/project" = "../repos/project"
+```
+
 ## Example profile for a generic command harness
 
 Not exercised by any test. The program and option names are placeholders for whichever coding agent is set up to run headless:

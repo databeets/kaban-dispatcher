@@ -21,23 +21,36 @@ from kaban_dispatcher.tokens import (
 
 DEFAULT_CONFIG_FILE = "kaban-dispatcher.toml"
 PLACEHOLDERS = ("board", "card", "run", "lane", "run_dir", "skill_file")
-ADAPTERS = ("command", "claude")
+ADAPTERS = ("command", "claude", "antigravity")
 EFFORTS = ("low", "medium", "high", "xhigh", "max")
 PERMISSION_MODES = ("acceptEdits", "auto", "bypassPermissions", "dontAsk", "plan")
+ANTIGRAVITY_MODES = ("accept-edits", "auto", "plan")
 WORKTREE_CLEANUPS = ("on-done", "always", "never")
 _MAX_BUDGET_USD = 100_000.0
-_CLAUDE_ONLY_KEYS = (
+_AGENT_ADAPTERS = ("claude", "antigravity")
+_AGENT_ONLY_KEYS = (
     "model",
     "effort",
-    "permission_mode",
-    "allowed_tools",
-    "max_budget_usd",
     "repos_dir",
     "repos",
     "worktree",
     "base_branch",
     "cleanup_worktree",
 )
+_CLAUDE_ONLY_KEYS = (
+    "permission_mode",
+    "allowed_tools",
+    "max_budget_usd",
+)
+_ANTIGRAVITY_ONLY_KEYS = (
+    "mode",
+    "sandbox",
+    "skip_permissions",
+)
+_DEFAULT_COMMANDS: dict[str, tuple[str, ...]] = {
+    "claude": ("claude",),
+    "antigravity": ("agy",),
+}
 
 _BOARD_KEY = re.compile(r"[a-z][a-z0-9]{1,19}")
 _ENV_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
@@ -107,6 +120,9 @@ class Profile:
     worktree: bool = True
     base_branch: str | None = None
     cleanup_worktree: str = "on-done"
+    mode: str | None = None
+    sandbox: bool = False
+    skip_permissions: bool = False
 
 
 @dataclass(frozen=True)
@@ -594,7 +610,7 @@ def _profile(name: str, table: _Table, actor: str, base: Path) -> Profile:
         )
     adapter = table.choice("adapter", ADAPTERS, default="command")
     assert adapter is not None
-    default_cmd = ("claude",) if adapter == "claude" else None
+    default_cmd = _DEFAULT_COMMANDS.get(adapter)
     command = _command(table, default=default_cmd)
     reporter = _actor(table, "reporter")
     if reporter == actor:
@@ -607,12 +623,9 @@ def _profile(name: str, table: _Table, actor: str, base: Path) -> Profile:
     output_limit = table.integer("output_limit", 1_048_576, 1024, 1_073_741_824)
     env = _env(table)
     inherit_env = _inherit_env(table)
-    if adapter == "claude":
+    if adapter in _AGENT_ADAPTERS:
         model = _single_line(table, "model")
         effort = table.choice("effort", EFFORTS)
-        permission_mode = table.choice("permission_mode", PERMISSION_MODES)
-        allowed_tools = _allowed_tools(table)
-        max_budget_usd = _max_budget_usd(table)
         repos_dir = table.path_value("repos_dir", base)
         repos = _repos(table, base)
         worktree = table.boolean("worktree", True)
@@ -622,22 +635,48 @@ def _profile(name: str, table: _Table, actor: str, base: Path) -> Profile:
         )
         assert cleanup_worktree is not None
     else:
+        for agent_key in _AGENT_ONLY_KEYS:
+            if table.has(agent_key):
+                key = table.key(agent_key)
+                raise ConfigError(
+                    key,
+                    f"{key}: only supported when adapter is 'claude' or 'antigravity'",
+                )
+        model = None
+        effort = None
+        repos_dir = None
+        repos = {}
+        worktree = True
+        base_branch = None
+        cleanup_worktree = "on-done"
+    if adapter == "claude":
+        permission_mode = table.choice("permission_mode", PERMISSION_MODES)
+        allowed_tools = _allowed_tools(table)
+        max_budget_usd = _max_budget_usd(table)
+    else:
         for claude_key in _CLAUDE_ONLY_KEYS:
             if table.has(claude_key):
                 key = table.key(claude_key)
                 raise ConfigError(
                     key, f"{key}: only supported when adapter is 'claude'"
                 )
-        model = None
-        effort = None
         permission_mode = None
         allowed_tools = ()
         max_budget_usd = None
-        repos_dir = None
-        repos = {}
-        worktree = True
-        base_branch = None
-        cleanup_worktree = "on-done"
+    if adapter == "antigravity":
+        mode = table.choice("mode", ANTIGRAVITY_MODES)
+        sandbox = table.boolean("sandbox", False)
+        skip_permissions = table.boolean("skip_permissions", False)
+    else:
+        for agy_key in _ANTIGRAVITY_ONLY_KEYS:
+            if table.has(agy_key):
+                key = table.key(agy_key)
+                raise ConfigError(
+                    key, f"{key}: only supported when adapter is 'antigravity'"
+                )
+        mode = None
+        sandbox = False
+        skip_permissions = False
     table.refuse_unknown()
     return Profile(
         name=name,
@@ -661,6 +700,9 @@ def _profile(name: str, table: _Table, actor: str, base: Path) -> Profile:
         worktree=worktree,
         base_branch=base_branch,
         cleanup_worktree=cleanup_worktree,
+        mode=mode,
+        sandbox=sandbox,
+        skip_permissions=skip_permissions,
     )
 
 
@@ -808,6 +850,22 @@ def _profile_json(profile: Profile) -> dict[str, Any]:
                 "permission_mode": profile.permission_mode,
                 "allowed_tools": list(profile.allowed_tools),
                 "max_budget_usd": profile.max_budget_usd,
+                "repos_dir": _path_text(profile.repos_dir),
+                "repos": {key: str(path) for key, path in profile.repos.items()},
+                "worktree": profile.worktree,
+                "base_branch": profile.base_branch,
+                "cleanup_worktree": profile.cleanup_worktree,
+            }
+        )
+    elif profile.adapter == "antigravity":
+        data.update(
+            {
+                "adapter": profile.adapter,
+                "model": profile.model,
+                "effort": profile.effort,
+                "mode": profile.mode,
+                "sandbox": profile.sandbox,
+                "skip_permissions": profile.skip_permissions,
                 "repos_dir": _path_text(profile.repos_dir),
                 "repos": {key: str(path) for key, path in profile.repos.items()},
                 "worktree": profile.worktree,
