@@ -7,7 +7,7 @@ Starts the harness for a claimed run through the one adapter of this change, a c
 ## ADDED Requirements
 
 ### Requirement: The command is started once per claim
-After each claim it makes or adopts, the dispatcher SHALL write the run folder and start the profile's command exactly once, within 2 seconds of the claim's answer. It SHALL start no command for a run it did not claim. Between the start of the command and the writing of its process record, nothing SHALL interrupt the dispatcher's handling of the run without the command being ended.
+After each claim it makes or adopts, the dispatcher SHALL write the run folder and start the profile's command exactly once, within 2 seconds of the claim's answer. It SHALL start no command for a run it did not claim. Between the start of the command and the writing of its process record, nothing SHALL interrupt the dispatcher's handling of the run without the command being ended, with one `command.start-cancelled` line at `warn` when it is.
 
 #### Scenario: One start for one claim
 - **GIVEN** the dispatcher is running and `S` sleeps
@@ -130,12 +130,12 @@ The command SHALL be started as the leader of a new process group, apart from th
 - **THEN** `S` records a process group id equal to its own process id, and different from the dispatcher's process group
 
 ### Requirement: The started process is recorded
-When it starts the command, the dispatcher SHALL write the process record `<state_dir>/processes/<board>-<card>-<run>.json` (mode 0600): a JSON object with `pgid`, the command's process group id, and `start_time`, that process's start time as the operating system reports it, to the finest unit it gives, a text compared only for equality. It SHALL remove the record when the run's handling ends, and read it without following a symbolic link.
+When it starts the command, the dispatcher SHALL write the process record `<state_dir>/processes/<board>-<card>-<run>.json` (mode 0600), a JSON object: `board`, `card`, `run`, `pgid` (the command's process group), `start_time` (the process's start as the system reports it, to its finest unit, as decimal seconds since the Unix epoch) and `max_seconds` (`timeout` plus `kill_grace`). It SHALL remove it when the run's handling ends, and read it without following a symbolic link.
 
 #### Scenario: The record names the command
 - **GIVEN** the dispatcher is running and `S` sleeps
 - **WHEN** card `<id>` is moved to `work` and 3 seconds pass
-- **THEN** `F/state/processes/build-<id>-r1.json` exists with mode 0600, parsing to an object whose `pgid` equals the process group id `S` recorded and whose `start_time` is a non-empty string, and the run folder holds no such record
+- **THEN** `F/state/processes/build-<id>-r1.json` exists with mode 0600, parsing to an object whose `pgid` equals the process group id `S` recorded `start_time` is a number within 2 seconds of `S`'s start, `max_seconds` is 21, and `board`, `card` and `run` are `"build"`, `"<id>"` and `"r1"`, and the run folder holds no such record
 
 #### Scenario: The record is removed when the run is handled
 - **GIVEN** the dispatcher is running and `S` reports `done`

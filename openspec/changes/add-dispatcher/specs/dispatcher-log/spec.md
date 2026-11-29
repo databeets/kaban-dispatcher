@@ -73,7 +73,7 @@ The log SHALL have `board.dropped`, `board.skipped` (`reason`: `not-dispatcher`,
 - **THEN** the log has a `run.claimed` line with `board` `"build"`, `card` `"<id>"`, `run` `"r1"`, `lane` `"work"`, `lane_revision` 2, `runner` `"stand-in"`, `skill` `"do-work"`, `reporter` `"agent:stand-in"` and `adopted` `false`
 
 ### Requirement: Command events
-The log SHALL have `command.started` (`pid`, `command`, `workdir`, `run_dir`), `command.start-failed` at `error`, `run.running`, `command.stopping` (`reason`: `timeout`, `run-ended`, `dispatcher-stopping`, `restarted` or `lost`; `pid`), `command.killed` and `command.record-failed` at `warn`, `command.group-ended` (`pid`), `output.truncated` (`limit`) and `command.ended` (`exit_status`, `signal`, `seconds`).
+The log SHALL have `command.started` (`pid`, `command`, `workdir`, `run_dir`), `command.start-failed` at `error`, `run.running`, `command.stopping` (`reason`: `timeout`, `run-ended`, `dispatcher-stopping`, `restarted` or `lost`; `pid`), `command.killed`, `command.record-failed`, `command.record-dropped` (`reason`) and `command.start-cancelled` at `warn`, `command.group-ended` (`pid`), `output.truncated` (`limit`) and `command.ended` (`exit_status`, `signal`, `seconds`).
 
 #### Scenario: Command lines
 - **GIVEN** the dispatcher is running and `S` exits 3
@@ -105,7 +105,12 @@ In check mode the log SHALL have `check.ok` (`subject`), `check.problem` (`subje
 - **THEN** every line other than `dispatcher.started` and `dispatcher.stopped` has an `event` that starts with `check.` or is `server.reachable`, and the `check.ok` line for board `build` has `subject` `"board"`
 
 ### Requirement: Once per decision
-A `card.skipped` or `claim.refused` line SHALL be written at most once per board, card, lane revision and reason in one life of the program, a `board.skipped` line with `not-dispatcher` at most once per board and version of its workflow, and one with `board-missing` at most once per absence of the board.
+A `card.skipped` or `claim.refused` line SHALL be written at most once per board, card, lane revision and reason in one life of the program, a `board.skipped` line with `not-dispatcher` at most once per board and version of its workflow, and one with `board-missing` at most once per absence of the board. A `request.failed` line for a refused read of a run during catch-up SHALL be written at most once per run.
+
+#### Scenario: A refused catch-up read is logged once
+- **GIVEN** card `<id>` is in `work` with run `r1`, claimed through the API by `dispatcher` and reported `done` by `agent:stand-in`, and the dispatcher runs through a relay that answers every `GET` of `r1` itself with 403 and `{"error": "not allowed"}`
+- **WHEN** the dispatcher runs for 7 seconds, covering at least three sweeps
+- **THEN** the log has exactly one `request.failed` line whose `path` names `r1`, with `status` 403, the card is still in `work`, and the dispatcher is still running
 
 #### Scenario: Sweeps do not repeat a skip
 - **GIVEN** card `<id>` in `work` has a run at its lane revision that ended `failed`, claimed by `dispatcher-2`
