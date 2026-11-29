@@ -20,6 +20,7 @@ from kaban_dispatcher.tokens import hide_tokens
 
 _SAFE_PART = re.compile(r"[A-Za-z0-9_-][A-Za-z0-9._-]*")
 _SLUG_BAD = re.compile(r"[^A-Za-z0-9._-]+")
+_MAX_DIFF_SUMMARY_CHARS = 800
 
 
 @dataclass(frozen=True)
@@ -253,6 +254,66 @@ class WorktreeManager:
                     hide_tokens(f"cannot write worktree.json: {reason}")[:200]
                 ) from None
         return info
+
+    async def diff_summary(self, info: WorktreeInfo) -> str | None:
+        """Summarize branch, commits, diff stat and uncommitted files; never raises."""
+        if not info.worktree.is_dir():
+            return None
+        try:
+            if info.base_commit is not None:
+                rc_cnt, out_cnt, _ = await self._run_git(
+                    "-C",
+                    str(info.worktree),
+                    "rev-list",
+                    "--count",
+                    f"{info.base_commit}..HEAD",
+                )
+                if rc_cnt != 0:
+                    return None
+                try:
+                    count = int(out_cnt.strip())
+                except ValueError:
+                    return None
+                diff_stat = ""
+                if count > 0:
+                    rc_diff, out_diff, _ = await self._run_git(
+                        "-C",
+                        str(info.worktree),
+                        "diff",
+                        "--stat",
+                        f"{info.base_commit}..HEAD",
+                    )
+                    if rc_diff == 0 and out_diff.strip():
+                        diff_stat = out_diff.strip("\r\n")
+                label = "commit" if count == 1 else "commits"
+                header = f"Branch: {info.branch} ({count} {label})"
+            else:
+                rc_wt, out_wt, _ = await self._run_git(
+                    "-C", str(info.worktree), "rev-parse", "--is-inside-work-tree"
+                )
+                if rc_wt != 0 or out_wt.strip() != "true":
+                    return None
+                header = f"Branch: {info.branch}"
+                diff_stat = ""
+
+            rc_st, out_st, _ = await self._run_git(
+                "-C", str(info.worktree), "status", "--short"
+            )
+            if rc_st != 0:
+                return None
+            uncommitted = out_st.strip("\r\n") if out_st.strip() else ""
+        except StartFailed, OSError:
+            return None
+
+        parts = [header]
+        if diff_stat:
+            parts.append(diff_stat)
+        if uncommitted:
+            parts.append(f"Uncommitted:\n{uncommitted}")
+        summary = "\n".join(parts)
+        if len(summary) > _MAX_DIFF_SUMMARY_CHARS:
+            summary = summary[: _MAX_DIFF_SUMMARY_CHARS - 3].rstrip() + "..."
+        return summary
 
     async def cleanup(
         self, info: WorktreeInfo, final_state: str | None, policy: str

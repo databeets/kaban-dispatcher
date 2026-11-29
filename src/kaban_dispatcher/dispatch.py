@@ -12,6 +12,7 @@ from typing import Any
 from kaban_dispatcher.adapters.base import InvalidRecord
 from kaban_dispatcher.errors import ReadRefused, Refused, TokenRefused, Transient
 from kaban_dispatcher.held_run import LOST, RESTARTED, Cause, HeldRun, report_failed
+from kaban_dispatcher.log import DEFAULT_DEDUP_LIMIT, BoundedSet
 from kaban_dispatcher.model import (
     OPEN_STATES,
     Card,
@@ -77,12 +78,14 @@ class Dispatcher:
             CardKey, str
         ] = {}  # profile of each claim in flight or held
         self.claiming: set[CardKey] = set()
-        self.attempted: set[VisitKey] = set()
-        self.given_up: set[VisitKey] = set()  # claims that met trouble twice
+        self.attempted: BoundedSet[VisitKey] = BoundedSet(DEFAULT_DEDUP_LIMIT)
+        self.given_up: BoundedSet[VisitKey] = BoundedSet(
+            DEFAULT_DEDUP_LIMIT
+        )  # claims that met trouble twice
         self.pending_records: set[str] = set()  # records kept for passing trouble
         self._records_read = False
-        self.caught_up: set[RunKey] = set()
-        self.lost_reported: set[RunKey] = set()
+        self.caught_up: BoundedSet[RunKey] = BoundedSet(DEFAULT_DEDUP_LIMIT)
+        self.lost_reported: BoundedSet[RunKey] = BoundedSet(DEFAULT_DEDUP_LIMIT)
         self.workflows: dict[str, Workflow] = {}
         self.dropped: set[str] = set()
         self.missing: set[str] = set()

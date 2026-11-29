@@ -21,6 +21,7 @@ from typing import TypeGuard
 from kaban_dispatcher.adapters.base import ExitInfo, InvalidRecord
 
 _CHUNK = 64 * 1024
+_MAX_STDOUT_LINE = 2 * 1024 * 1024
 
 
 def start_time(pid: int) -> float | None:
@@ -359,15 +360,62 @@ def _copy_to_sink(read_fd: int, sink: _OutputSink) -> None:
         os.close(read_fd)
 
 
+def _emit_stdout_lines(
+    chunk: bytes,
+    buf: bytearray,
+    discard: bool,
+    on_line: Callable[[bytes], None],
+    max_line: int = _MAX_STDOUT_LINE,
+) -> bool:
+    """Split `chunk` on newlines into `on_line`, bounding buffered line length."""
+    pos = 0
+    n = len(chunk)
+    while pos < n:
+        nl = chunk.find(b"\n", pos)
+        if nl == -1:
+            part = chunk[pos:]
+            if not discard:
+                if len(buf) + len(part) > max_line:
+                    buf.clear()
+                    discard = True
+                else:
+                    buf.extend(part)
+            break
+        part = chunk[pos:nl]
+        pos = nl + 1
+        if discard:
+            discard = False
+            continue
+        if len(buf) + len(part) > max_line:
+            buf.clear()
+            continue
+        buf.extend(part)
+        line = bytes(buf)
+        buf.clear()
+        with contextlib.suppress(Exception):
+            on_line(line)
+    return discard
+
+
 def _copy_stdout_and_sink(
-    read_fd: int, stdout_file: Path, stdout_limit: int, sink: _OutputSink
+    read_fd: int,
+    stdout_file: Path | None,
+    stdout_limit: int,
+    sink: _OutputSink,
+    on_stdout_line: Callable[[bytes], None] | None = None,
+    max_line: int = _MAX_STDOUT_LINE,
 ) -> None:
     kept = 0
-    fd = os.open(
-        stdout_file, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600
-    )
+    buf = bytearray()
+    discard = False
+    fd: int | None = None
+    if stdout_file is not None:
+        fd = os.open(
+            stdout_file, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600
+        )
     try:
-        os.fchmod(fd, 0o600)
+        if fd is not None:
+            os.fchmod(fd, 0o600)
         while True:
             try:
                 chunk = os.read(read_fd, _CHUNK)
@@ -375,7 +423,7 @@ def _copy_stdout_and_sink(
                 break
             if not chunk:
                 break
-            if kept < stdout_limit:
+            if fd is not None and kept < stdout_limit:
                 part = chunk[: stdout_limit - kept]
                 if part:
                     view = memoryview(part)
@@ -384,8 +432,16 @@ def _copy_stdout_and_sink(
                         view = view[written:]
                     kept += len(part)
             sink.write(chunk)
+            if on_stdout_line is not None:
+                discard = _emit_stdout_lines(
+                    chunk, buf, discard, on_stdout_line, max_line
+                )
+        if on_stdout_line is not None and buf and not discard:
+            with contextlib.suppress(Exception):
+                on_stdout_line(bytes(buf))
     finally:
-        os.close(fd)
+        if fd is not None:
+            os.close(fd)
         os.close(read_fd)
 
 
@@ -419,6 +475,7 @@ class Process:
         *,
         stdout_file: Path | None = None,
         stdout_limit: int | None = None,
+        on_stdout_line: Callable[[bytes], None] | None = None,
     ) -> Process:
         """Start the command; raise `OSError` when it cannot start.
 
@@ -427,7 +484,8 @@ class Process:
         without the process being ended: the spawn is shielded from cancellation,
         and what follows it does not wait for anything.
         """
-        if stdout_file is None:
+        split_stdout = stdout_file is not None or on_stdout_line is not None
+        if not split_stdout:
             read_fd, write_fd = os.pipe()
             out_read: int | None = None
             out_write: int | None = None
@@ -471,7 +529,7 @@ class Process:
         try:
             if cancelled:
                 raise asyncio.CancelledError()
-            if stdout_file is None:
+            if not split_stdout:
                 single_done = threading.Event()
                 process = cls(proc, time.monotonic(), (single_done,))
                 on_started(proc.pid)
@@ -494,7 +552,9 @@ class Process:
 
                 def out_reader() -> None:
                     try:
-                        _copy_stdout_and_sink(out_read, stdout_file, cap, sink)
+                        _copy_stdout_and_sink(
+                            out_read, stdout_file, cap, sink, on_stdout_line
+                        )
                     finally:
                         out_done.set()
 

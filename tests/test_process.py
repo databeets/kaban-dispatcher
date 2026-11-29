@@ -4,6 +4,7 @@ import asyncio
 import io
 import json
 import os
+import sys
 import time
 from collections.abc import Awaitable, Callable
 from pathlib import Path
@@ -11,6 +12,7 @@ from typing import Any
 
 from kaban_dispatcher.adapters.command import CommandAdapter, CommandHandle
 from kaban_dispatcher.log import Log
+from kaban_dispatcher.process import Process, _copy_stdout_and_sink, _OutputSink
 from kaban_dispatcher.rundir import create_run_dir
 from tests.conftest import Standin, group_alive
 from tests.test_adapter import context, profile
@@ -133,3 +135,59 @@ def test_a_signal_exit_is_named(tmp_path: Path) -> None:
         assert info.signal == "SIGKILL"
 
     asyncio.run(main())
+
+
+def test_on_stdout_line_survives_truncation_and_oversized_line(tmp_path: Path) -> None:
+    script = tmp_path / "emit.py"
+    script.write_text(
+        "import json, sys\n"
+        "for i in range(60):\n"
+        '    print(json.dumps({"event": "step_update", "i": i, "p": "x" * 60}), '
+        "flush=True)\n"
+        'print(\'{"event":"result","result":{"status":"SUCCESS"}}\', flush=True)\n'
+    )
+    output_log = tmp_path / "output.log"
+    output_log.write_bytes(b"")
+    stdout_file = tmp_path / "stdout.ndjson"
+    truncated = [False]
+    lines: list[bytes] = []
+
+    async def main() -> None:
+        proc = await Process.start(
+            [sys.executable, str(script)],
+            tmp_path,
+            dict(os.environ),
+            output_log,
+            output_limit=512,
+            on_truncated=lambda: truncated.__setitem__(0, True),
+            stdout_file=stdout_file,
+            stdout_limit=512,
+            on_stdout_line=lines.append,
+        )
+        info = await asyncio.wait_for(proc.wait(), 5)
+        await proc.wait_output(2.0)
+        assert info.exit_status == 0
+
+    asyncio.run(main())
+    assert truncated[0] is True
+    assert len(stdout_file.read_bytes()) == 512
+    assert len(lines) == 61
+    assert lines[-1] == b'{"event":"result","result":{"status":"SUCCESS"}}'
+
+    # Oversized line is discarded safely; later lines and EOF line still arrive.
+    read_fd, write_fd = os.pipe()
+    payload = b"ok-1\n" + (b"z" * 200) + b"\nok-2\nfinal-no-nl"
+    os.write(write_fd, payload)
+    os.close(write_fd)
+    sink_file = tmp_path / "sink.log"
+    sink_file.write_bytes(b"")
+    seen: list[bytes] = []
+    _copy_stdout_and_sink(
+        read_fd,
+        None,
+        0,
+        _OutputSink(sink_file, 1024, lambda: None),
+        on_stdout_line=seen.append,
+        max_line=64,
+    )
+    assert seen == [b"ok-1", b"ok-2", b"final-no-nl"]

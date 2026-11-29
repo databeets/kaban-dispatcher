@@ -37,6 +37,44 @@ import urllib.request
 from pathlib import Path
 
 mode = os.environ.get("FAKE_AGY_MODE", "success")
+fmt = "stream-json"
+if "--output-format" in sys.argv:
+    idx = sys.argv.index("--output-format")
+    if idx + 1 < len(sys.argv):
+        fmt = sys.argv[idx + 1]
+if os.environ.get("FAKE_AGY_FORMAT"):
+    fmt = os.environ["FAKE_AGY_FORMAT"]
+
+
+def emit_event(obj):
+    print(json.dumps(obj), flush=True)
+
+
+def emit_result(result_obj, conv_id="conv-ok"):
+    if fmt == "stream-json":
+        emit_event({"event": "init", "conversation_id": conv_id})
+        flood = int(os.environ.get("FAKE_AGY_FLOOD_LINES", "0"))
+        if flood > 0:
+            pad = "x" * 100
+            for i in range(flood):
+                emit_event({
+                    "event": "step_update",
+                    "step": i + 1,
+                    "status": "RUNNING",
+                    "detail": pad,
+                })
+        else:
+            emit_event({
+                "event": "step_update",
+                "step": 1,
+                "status": "RUNNING",
+                "detail": "Working on card",
+            })
+        emit_event({"event": "result", "result": result_obj})
+    else:
+        emit_event(result_obj)
+
+
 record_dir = os.environ.get("FAKE_AGY_RECORD")
 if record_dir:
     card_tag = os.environ.get("KABAN_CARD", "x")
@@ -79,24 +117,24 @@ if mode == "self-needs-input":
     req = urllib.request.Request(url, data=body, headers=headers, method="POST")
     with urllib.request.urlopen(req, timeout=5) as resp:
         resp.read()
-    print(json.dumps({
+    emit_result({
         "conversation_id": "conv-1",
         "status": "SUCCESS",
         "response": "Asked user a question.",
         "duration_seconds": 1.2,
         "num_turns": 1,
         "usage": {},
-    }))
+    }, conv_id="conv-1")
     sys.exit(0)
 
 if mode == "error":
-    print(json.dumps({
+    emit_result({
         "conversation_id": "",
         "status": "ERROR",
         "response": "",
         "error": "Model request failed: quota exhausted",
         "finished_reason": "error",
-    }))
+    }, conv_id="")
     sys.exit(1)
 
 if mode == "startup-crash":
@@ -106,24 +144,27 @@ if mode == "startup-crash":
 
 if mode == "bad-chars":
     raw_resp = "done\\x00\\x07\\x1b[32m\\tpart1\\npart2 " + ("z" * 4500)
-    print(json.dumps({
+    emit_result({
         "conversation_id": "conv-2",
         "status": "SUCCESS",
         "response": raw_resp,
         "duration_seconds": 0.9,
         "num_turns": 2,
         "usage": {},
-    }))
+    }, conv_id="conv-2")
     sys.exit(0)
 
-print(json.dumps({
+response_text = os.environ.get("FAKE_AGY_RESPONSE", "Implemented changes cleanly.")
+if os.environ.get("FAKE_AGY_RESPONSE_LEN"):
+    response_text = "A" * int(os.environ["FAKE_AGY_RESPONSE_LEN"])
+emit_result({
     "conversation_id": "conv-ok",
     "status": "SUCCESS",
-    "response": os.environ.get("FAKE_AGY_RESPONSE", "Implemented changes cleanly."),
+    "response": response_text,
     "duration_seconds": 2.4,
     "num_turns": 3,
     "usage": {"input_tokens": 120, "output_tokens": 45},
-}))
+})
 sys.exit(0)
 """
 
@@ -335,7 +376,7 @@ def test_build_argv_flags_and_folded_prompt(tmp_path: Path) -> None:
     )
     argv = build_argv(ctx, settings.config_dir, wt, wt.worktree)
     assert argv[0] == str(fake)
-    assert argv[argv.index("--output-format") + 1] == "json"
+    assert argv[argv.index("--output-format") + 1] == "stream-json"
     assert argv[argv.index("--add-dir") + 1] == str(run_dir)
     assert argv[argv.index("--model") + 1] == "gemini-3-pro"
     assert argv[argv.index("--effort") + 1] == "xhigh"
@@ -468,6 +509,67 @@ def test_parse_antigravity_result_variants() -> None:
         ).reported_state
         == "failed"
     )
+
+    # Stream-json NDJSON format (init, step_update, result) is parsed cleanly.
+    stream_ok = parse_antigravity_result(
+        (
+            "\n".join(
+                [
+                    json.dumps({"event": "init", "conversation_id": "conv-s"}),
+                    json.dumps({"event": "step_update", "status": "RUNNING"}),
+                    json.dumps(
+                        {
+                            "event": "result",
+                            "result": {
+                                "conversation_id": "conv-s",
+                                "status": "SUCCESS",
+                                "response": "Streamed OK.",
+                            },
+                        }
+                    ),
+                ]
+            )
+            + "\n"
+        ).encode(),
+        ok_base,
+    )
+    assert (stream_ok.reported_state, stream_ok.reported_note, stream_ok.cost_usd) == (
+        "done",
+        "Streamed OK.",
+        None,
+    )
+
+    # Stream-json denied_actions with empty response reports failed.
+    stream_denied = parse_antigravity_result(
+        (
+            json.dumps(
+                {
+                    "event": "result",
+                    "result": {
+                        "status": "SUCCESS",
+                        "response": "",
+                        "denied_actions": [{"action": "shell", "display_name": "Run"}],
+                    },
+                }
+            )
+            + "\n"
+        ).encode(),
+        ok_base,
+    )
+    assert stream_denied.reported_state == "failed"
+    assert stream_denied.reported_note == "Antigravity stopped with denied actions: Run"
+
+    # Stream-json without a result event (even with status on step_update) is ignored.
+    stream_incomplete = parse_antigravity_result(
+        (
+            json.dumps({"event": "init", "conversation_id": "conv-x"})
+            + "\n"
+            + json.dumps({"event": "step_update", "status": "RUNNING"})
+            + "\n"
+        ).encode(),
+        ok_base,
+    )
+    assert stream_incomplete == ok_base
 
     # Empty stdout, malformed JSON, unrelated JSON, and signals leave info unchanged.
     assert parse_antigravity_result(b"", err_base) == err_base
@@ -620,7 +722,10 @@ def test_antigravity_dispatch_success_stderr_and_worktree_cleanup(
     wait_for(lambda: kaban.card_lane("build", card) == "review", timeout=8)
     run = kaban.runs("build", card)[0]
     assert run["state"] == "done"
-    assert run["note"] == "Implemented changes cleanly."
+    assert run["note"].startswith("Implemented changes cleanly.\n\nBranch: ")
+    assert f"kaban/build/{card}/agy-feat-r1 (1 commit)" in run["note"]
+    assert "agy-feature.txt" in run["note"]
+    assert len(run["note"]) <= 4000
     assert run.get("cost_usd") is None
 
     # Stderr did not corrupt antigravity-result.json, while output.log captured both.
@@ -628,12 +733,16 @@ def test_antigravity_dispatch_success_stderr_and_worktree_cleanup(
     assert call["home"] == os.environ.get("HOME")
     assert "--sandbox" in call["argv"]
     assert call["argv"][call["argv"].index("--mode") + 1] == "auto"
+    assert call["argv"][call["argv"].index("--output-format") + 1] == "stream-json"
     run_dir = Path(call["env"]["KABAN_RUN_DIR"])
     result_file = run_dir / "antigravity-result.json"
     assert stat.S_IMODE(result_file.stat().st_mode) == 0o600
-    assert json.loads(result_file.read_text())["status"] == "SUCCESS"
+    events = [json.loads(line) for line in result_file.read_text().splitlines()]
+    assert [ev["event"] for ev in events] == ["init", "step_update", "result"]
+    assert events[-1]["result"]["status"] == "SUCCESS"
     output_log = (run_dir / "output.log").read_text()
     assert "WARN: noisy stderr warning" in output_log
+    assert '"event": "step_update"' in output_log
     assert '"status": "SUCCESS"' in output_log
 
     # Clean worktree directory was removed under on-done, branch + commit kept.
@@ -785,3 +894,98 @@ def test_antigravity_parallel_worktrees_on_same_repo(
     )
     branches = git(repo, "branch", "--list", "kaban/build/*").splitlines()
     assert len(branches) == 2
+
+
+def test_antigravity_stream_json_survives_truncation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import kaban_dispatcher.adapters.antigravity as agy_mod
+
+    # Shrink stdout capture cap so even antigravity-result.json truncates mid-stream.
+    monkeypatch.setattr(agy_mod, "_MIN_STDOUT_CAPTURE", 512)
+    monkeypatch.setattr(agy_mod, "_MAX_STDOUT_CAPTURE", 1024)
+
+    (tmp_path / "skills").mkdir()
+    fake = write_fake_agy(tmp_path)
+    cfg = tmp_path / "dispatcher.toml"
+    cfg.write_text(
+        toml_text(
+            {
+                "actor": "dispatcher",
+                "profiles": {
+                    "a": {
+                        "adapter": "antigravity",
+                        "command": [str(fake)],
+                        "reporter": "agent:a",
+                        "worktree": False,
+                        "output_limit": 1024,
+                        "env": {
+                            "FAKE_AGY_FLOOD_LINES": "40",
+                            "FAKE_AGY_RESPONSE": "Result after heavy streaming.",
+                        },
+                    }
+                },
+            }
+        )
+    )
+    settings, _ = load_config(cfg)
+    (tmp_path / "state").mkdir()
+    run_dir = (
+        tmp_path / "state" / "runs" / "build" / "task-0001" / "r1-20261129T000000Z"
+    )
+    create_run_dir(tmp_path / "state", run_dir, {"id": "r1"}, {"id": "task-0001"}, b"")
+    ctx = context(
+        run_dir,
+        profile=settings.profiles["a"],
+        card_json={"id": "task-0001"},
+        state_dir=tmp_path / "state",
+    )
+    stream = io.StringIO()
+    adapter = AntigravityAdapter(Log(stream), settings.config_dir, dict(os.environ))
+
+    async def main() -> ExitInfo:
+        handle = await adapter.start(ctx)
+        return await handle.wait()
+
+    info = asyncio.run(main())
+    assert info.exit_status == 0
+    assert info.reported_state == "done"
+    assert info.reported_note == "Result after heavy streaming."
+    assert '"output.truncated"' in stream.getvalue()
+    # Both output.log and antigravity-result.json were truncated before the result line.
+    assert "Result after heavy streaming." not in (
+        run_dir / "antigravity-result.json"
+    ).read_text(errors="replace")
+
+
+def test_antigravity_worktree_summary_with_long_response_stays_within_cap(
+    kaban: FakeKaban, folder: Folder
+) -> None:
+    agy_board(kaban)
+    init_repo(folder.path / "repos" / "demo")
+    fake = write_fake_agy(folder.path)
+    folder.config(
+        profiles={
+            "agy-dev": {
+                "adapter": "antigravity",
+                "command": [str(fake)],
+                "reporter": "agent:agy-dev",
+                "repos_dir": str(folder.path / "repos"),
+                "worktree": True,
+                "cleanup_worktree": "on-done",
+                "env": {
+                    "FAKE_AGY_COMMIT": "agy-big.txt",
+                    "FAKE_AGY_RESPONSE_LEN": "5000",
+                },
+            }
+        }
+    )
+    program = folder.run()
+    program.wait_line("sweep.finished", timeout=5)
+    card = kaban.card_in("build", "work", repo="demo")
+    wait_for(lambda: kaban.card_lane("build", card) == "review", timeout=8)
+    run = kaban.runs("build", card)[0]
+    assert run["state"] == "done"
+    assert len(run["note"]) <= 4000
+    assert f"Branch: kaban/build/{card}/r1 (1 commit)" in run["note"]
+    assert "agy-big.txt" in run["note"]

@@ -5,12 +5,51 @@ import json
 import os
 import sys
 import threading
-from collections.abc import Hashable
+from collections.abc import Collection, Hashable, Iterator
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, TextIO
 
 from kaban_dispatcher.tokens import hide_tokens
+
+DEFAULT_DEDUP_LIMIT = 10_000
+
+
+class BoundedSet[T: Hashable](Collection[T]):
+    """A set with a fixed maximum size that evicts the oldest entry (FIFO)."""
+
+    def __init__(self, max_size: int = DEFAULT_DEDUP_LIMIT) -> None:
+        if max_size < 1:
+            raise ValueError("max_size must be at least 1")
+        self._max_size = max_size
+        self._items: dict[T, None] = {}
+
+    @property
+    def max_size(self) -> int:
+        return self._max_size
+
+    def add(self, item: T) -> None:
+        if item in self._items:
+            return
+        if len(self._items) >= self._max_size:
+            del self._items[next(iter(self._items))]
+        self._items[item] = None
+
+    def discard(self, item: T) -> None:
+        self._items.pop(item, None)
+
+    def clear(self) -> None:
+        self._items.clear()
+
+    def __contains__(self, item: object) -> bool:
+        return item in self._items
+
+    def __len__(self) -> int:
+        return len(self._items)
+
+    def __iter__(self) -> Iterator[T]:
+        return iter(self._items)
+
 
 # Every event of the log, with its level and the keys it adds to the common ones.
 EVENTS: dict[str, tuple[str, tuple[str, ...]]] = {
@@ -71,13 +110,15 @@ def timestamp(moment: datetime | None = None) -> str:
 class Log:
     """Writes log lines to standard error and, when set, appends them to a file."""
 
-    def __init__(self, stream: TextIO | None = None) -> None:
+    def __init__(
+        self, stream: TextIO | None = None, *, once_limit: int = DEFAULT_DEDUP_LIMIT
+    ) -> None:
         self._stream = stream if stream is not None else sys.stderr
         self._file_fd: int | None = None
         self._file_path: Path | None = None
         self._file_failed = False
         self._lock = threading.Lock()
-        self._once: set[Hashable] = set()
+        self._once: BoundedSet[Hashable] = BoundedSet(once_limit)
 
     def open_file(self, path: Path) -> None:
         """Append every later line to `path`, created with mode 0600 when missing."""

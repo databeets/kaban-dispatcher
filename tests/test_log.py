@@ -4,12 +4,15 @@ import io
 import json
 import re
 import stat
+from collections.abc import Collection
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import pytest
 
-from kaban_dispatcher.log import EVENTS, Log, timestamp
+from kaban_dispatcher.dispatch import Dispatcher
+from kaban_dispatcher.log import DEFAULT_DEDUP_LIMIT, EVENTS, BoundedSet, Log, timestamp
+from kaban_dispatcher.services import Services
 from tests.conftest import make_token
 
 COMMON = ("at", "level", "event", "board", "card", "run", "message")
@@ -92,3 +95,64 @@ def test_once() -> None:
     assert log.once(key)
     assert not log.once(key)
     assert log.once(("card.skipped", "build", "task-0001", 4, "has-run"))
+
+
+def test_bounded_set_fifo_eviction_and_collection_semantics() -> None:
+    with pytest.raises(ValueError):
+        BoundedSet(0)
+
+    items: BoundedSet[str] = BoundedSet(3)
+    assert isinstance(items, Collection)
+    assert items.max_size == 3
+
+    items.add("a")
+    items.add("b")
+    items.add("c")
+    assert len(items) == 3
+    assert list(items) == ["a", "b", "c"]
+    assert "a" in items and "z" not in items
+
+    # Re-adding an existing item is a no-op and preserves FIFO order.
+    items.add("a")
+    assert list(items) == ["a", "b", "c"]
+
+    # Adding a 4th item evicts the oldest ("a").
+    items.add("d")
+    assert len(items) == 3
+    assert "a" not in items
+    assert list(items) == ["b", "c", "d"]
+
+    # Discard frees room without evicting on the next add.
+    items.discard("c")
+    items.discard("missing")
+    assert list(items) == ["b", "d"]
+    items.add("e")
+    assert list(items) == ["b", "d", "e"]
+
+    items.clear()
+    assert len(items) == 0
+    assert list(items) == []
+
+
+def test_log_once_bounds_memory_with_fifo_eviction() -> None:
+    log = Log(io.StringIO(), once_limit=3)
+    assert log.once("k1") is True
+    assert log.once("k2") is True
+    assert log.once("k3") is True
+    assert log.once("k1") is False
+    # Adding k4 evicts k1 so k1 can be seen again while k2..k4 stay deduplicated.
+    assert log.once("k4") is True
+    assert log.once("k2") is False
+    assert log.once("k3") is False
+    assert log.once("k4") is False
+    assert log.once("k1") is True
+    log.forget("k1")
+    assert log.once("k1") is True
+
+
+def test_dispatcher_dedup_sets_are_bounded() -> None:
+    dispatcher = Dispatcher(cast(Services, None))
+    for attr in ("attempted", "given_up", "caught_up", "lost_reported"):
+        dedup = getattr(dispatcher, attr)
+        assert isinstance(dedup, BoundedSet), attr
+        assert dedup.max_size == DEFAULT_DEDUP_LIMIT

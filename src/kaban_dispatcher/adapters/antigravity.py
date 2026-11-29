@@ -1,16 +1,19 @@
-"""Headless Antigravity (`agy`) adapter: JSON result parsing and git worktrees."""
+"""Headless Antigravity (`agy`) adapter: live stream-json parsing and git worktrees."""
 
 import asyncio
 import json
 import os
 import shutil
 import signal
+import threading
 from collections.abc import Mapping
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
 from kaban_dispatcher.adapters.base import ExitInfo, Leftover, RunContext, StartFailed
 from kaban_dispatcher.adapters.claude import (
+    append_worktree_summary,
     build_prompt,
     build_system_prompt,
     sanitize_note,
@@ -44,13 +47,57 @@ _MIN_STDOUT_CAPTURE = 4 * 1024 * 1024
 _MAX_STDOUT_CAPTURE = 64 * 1024 * 1024
 
 
+def _unwrap_result_object(obj: Any) -> dict[str, Any] | None:
+    if not isinstance(obj, dict):
+        return None
+    if "event" in obj:
+        if obj.get("event") == "result":
+            inner = obj.get("result")
+            if isinstance(inner, dict) and isinstance(inner.get("status"), str):
+                return inner
+        return None
+    if isinstance(obj.get("status"), str):
+        return obj
+    return None
+
+
+def _parse_result_line(line: bytes) -> dict[str, Any] | None:
+    stripped = line.strip()
+    if not stripped.startswith(b"{"):
+        return None
+    try:
+        obj = json.loads(stripped)
+    except ValueError:
+        return None
+    return _unwrap_result_object(obj)
+
+
+class _ResultCapture:
+    """Thread-safe holder for the latest streaming result event from `agy` stdout."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._latest: dict[str, Any] | None = None
+
+    def feed(self, line: bytes) -> None:
+        parsed = _parse_result_line(line)
+        if parsed is not None:
+            with self._lock:
+                self._latest = parsed
+
+    def latest(self) -> dict[str, Any] | None:
+        with self._lock:
+            return self._latest
+
+
 def _extract_result_object(text: str) -> dict[str, Any] | None:
     try:
         parsed = json.loads(text)
     except ValueError:
         parsed = None
-    if isinstance(parsed, dict) and isinstance(parsed.get("status"), str):
-        return parsed
+    unwrapped = _unwrap_result_object(parsed)
+    if unwrapped is not None:
+        return unwrapped
     for line in reversed(text.splitlines()):
         stripped = line.strip()
         if not stripped.startswith("{"):
@@ -59,8 +106,9 @@ def _extract_result_object(text: str) -> dict[str, Any] | None:
             obj = json.loads(stripped)
         except ValueError:
             continue
-        if isinstance(obj, dict) and isinstance(obj.get("status"), str):
-            return obj
+        unwrapped = _unwrap_result_object(obj)
+        if unwrapped is not None:
+            return unwrapped
     return None
 
 
@@ -73,15 +121,8 @@ def _denied_action_label(item: Any) -> str:
     return str(item)
 
 
-def parse_antigravity_result(raw: bytes, info: ExitInfo) -> ExitInfo:
-    """Parse `agy -p --output-format json` stdout into `ExitInfo` fields."""
+def _exit_info_from_payload(payload: dict[str, Any], info: ExitInfo) -> ExitInfo:
     if info.signal is not None:
-        return info
-    text = raw.decode("utf-8", errors="replace").strip()
-    if not text:
-        return info
-    payload = _extract_result_object(text)
-    if payload is None:
         return info
 
     status = payload.get("status")
@@ -124,6 +165,19 @@ def parse_antigravity_result(raw: bytes, info: ExitInfo) -> ExitInfo:
     )
 
 
+def parse_antigravity_result(raw: bytes, info: ExitInfo) -> ExitInfo:
+    """Parse `agy -p --output-format stream-json` (or `json`) stdout into `ExitInfo`."""
+    if info.signal is not None:
+        return info
+    text = raw.decode("utf-8", errors="replace").strip()
+    if not text:
+        return info
+    payload = _extract_result_object(text)
+    if payload is None:
+        return info
+    return _exit_info_from_payload(payload, info)
+
+
 def build_antigravity_prompt(
     ctx: RunContext, worktree: WorktreeInfo | None, workdir: Path
 ) -> str:
@@ -148,7 +202,7 @@ def build_argv(
             "-p",
             build_antigravity_prompt(ctx, worktree, workdir),
             "--output-format",
-            "json",
+            "stream-json",
             "--add-dir",
             str(ctx.run_dir),
         ]
@@ -175,6 +229,7 @@ class AntigravityHandle:
         worktrees: WorktreeManager,
         worktree: WorktreeInfo | None,
         cleanup_policy: str,
+        capture: _ResultCapture | None = None,
     ) -> None:
         self._process = process
         self._kill_wait = kill_wait
@@ -182,16 +237,31 @@ class AntigravityHandle:
         self._worktrees = worktrees
         self._worktree = worktree
         self._cleanup_policy = cleanup_policy
+        self._capture = capture
         self.pid = process.pid
 
     async def wait(self) -> ExitInfo:
         info = await self._process.wait()
         await self._process.wait_output(self._kill_wait)
-        try:
-            raw = self._result_path.read_bytes()
-        except OSError:
-            return info
-        return parse_antigravity_result(raw, info)
+        payload = self._capture.latest() if self._capture is not None else None
+        if payload is not None:
+            parsed = _exit_info_from_payload(payload, info)
+        else:
+            try:
+                raw = self._result_path.read_bytes()
+            except OSError:
+                return info
+            parsed = parse_antigravity_result(raw, info)
+        if parsed.reported_state is not None and self._worktree is not None:
+            summary = await self._worktrees.diff_summary(self._worktree)
+            if summary is not None:
+                parsed = replace(
+                    parsed,
+                    reported_note=append_worktree_summary(
+                        parsed.reported_note or "", summary
+                    ),
+                )
+        return parsed
 
     async def terminate(self) -> None:
         self._process.signal_group(signal.SIGTERM)
@@ -322,6 +392,8 @@ class AntigravityAdapter:
                 run=ctx.run,
             )
 
+        capture = _ResultCapture()
+
         try:
             process = await Process.start(
                 argv,
@@ -334,6 +406,7 @@ class AntigravityAdapter:
                 on_cancelled=cancelled,
                 stdout_file=result_path,
                 stdout_limit=stdout_cap,
+                on_stdout_line=capture.feed,
             )
         except OSError as error:
             if worktree is not None:
@@ -363,6 +436,7 @@ class AntigravityAdapter:
             worktrees=self._worktrees,
             worktree=worktree,
             cleanup_policy=ctx.profile.cleanup_worktree,
+            capture=capture,
         )
 
     def record_run(self, record: Path) -> tuple[str, str, str] | None:

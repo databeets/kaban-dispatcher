@@ -214,7 +214,7 @@ A profile may set `adapter = "claude"` (default is `"command"`). In `"claude"` m
   - `worktree`: boolean (default `true`); when a git repository is resolved, creates an isolated git worktree under `<state_dir>/worktrees/<board>-<card>-<run>` on branch `kaban/<board>/<card>/<run>` (or `kaban/<board>/<card>/<change>-<run>` when the card names a `change`) and writes `<run_dir>/worktree.json`.
   - `base_branch`: base ref for new worktrees (default `"HEAD"`).
   - `cleanup_worktree`: `"on-done"` (default; removes the checked-out worktree directory when the run ends `done` and `git status --porcelain` is clean, keeping the branch), `"always"` (removes the worktree directory on any end, keeping branches with commits), or `"never"`.
-- If the agent already reported a terminal outcome itself (such as `needs-input` with a `question`, or `done`), the dispatcher respects that report. Otherwise it parses `<run_dir>/claude-result.json`, reports `done` or `failed` along with `total_cost_usd` (`cost_usd`), and moves the card per workflow `outcomes`.
+- If the agent already reported a terminal outcome itself (such as `needs-input` with a `question`, or `done`), the dispatcher respects that report. Otherwise it parses `<run_dir>/claude-result.json`, appends a worktree branch and `git diff --stat` summary footer (when a worktree was used, preserving the footer within the 4,000-character note cap), reports `done` or `failed` along with `total_cost_usd` (`cost_usd`), and moves the card per workflow `outcomes`.
 
 ```toml
 [profiles.claude-coder]
@@ -242,7 +242,7 @@ max_parallel = 2
 A profile may set `adapter = "antigravity"` (default is `"command"`). In `"antigravity"` mode:
 
 - `command` is optional and defaults to `["agy"]` (it may still be overridden with a custom wrapper or executable).
-- The dispatcher runs `agy` non-interactively with `-p` (combining operational/worktree instructions with the card/skill prompt), `--output-format json`, and `--add-dir <run_dir>`, saving stdout to `<run_dir>/antigravity-result.json` while keeping combined stdout/stderr logs in `<run_dir>/output.log`.
+- The dispatcher runs `agy` non-interactively with `-p` (combining operational/worktree instructions with the card/skill prompt), `--output-format stream-json`, and `--add-dir <run_dir>`, streaming live NDJSON events (`init`, `step_update`, `result`) to `<run_dir>/output.log` and `<run_dir>/antigravity-result.json` while capturing the final `result` event directly from the stdout stream so truncation never loses it.
 - Optional Antigravity profile keys (rejected on `adapter = "command"` profiles; `mode`, `sandbox`, and `skip_permissions` are also rejected on `adapter = "claude"`, while Claude-only keys `permission_mode`, `allowed_tools`, and `max_budget_usd` are rejected on `adapter = "antigravity"`):
   - `model`: passed to `--model`.
   - `effort`: `low`, `medium`, `high`, `xhigh`, or `max` (`--effort`).
@@ -254,7 +254,7 @@ A profile may set `adapter = "antigravity"` (default is `"command"`). In `"antig
   - `worktree`: boolean (default `true`); creates an isolated git worktree and writes `<run_dir>/worktree.json` using the same layout and branch rules as the Claude adapter.
   - `base_branch`: base ref for new worktrees (default `"HEAD"`).
   - `cleanup_worktree`: `"on-done"` (default), `"always"`, or `"never"`.
-- If the agent already reported a terminal outcome itself (such as `needs-input` with a `question`, or `done`), the dispatcher respects that report. Otherwise it parses `<run_dir>/antigravity-result.json`: exit status `0` with `"status": "SUCCESS"` reports `done` with the sanitized `response`; any non-zero exit or non-`SUCCESS` status reports `failed` with the sanitized `error` (or `response`), falling back to the standard exit cause when stdout holds no valid JSON result.
+- If the agent already reported a terminal outcome itself (such as `needs-input` with a `question`, or `done`), the dispatcher respects that report. Otherwise it reads the streamed `result` event (falling back to `<run_dir>/antigravity-result.json`, supporting both `stream-json` NDJSON and legacy single-object JSON): exit status `0` with `"status": "SUCCESS"` reports `done` with the sanitized `response` (unless `denied_actions` is non-empty and `response` is empty, which reports `failed`); any non-zero exit or non-`SUCCESS` status reports `failed` with the sanitized `error` (or `response`), falling back to the standard exit cause when stdout holds no valid JSON result. When a worktree was used, a branch and `git diff --stat` summary footer is appended within the 4,000-character note cap.
 
 ```toml
 [profiles.agy-coder]

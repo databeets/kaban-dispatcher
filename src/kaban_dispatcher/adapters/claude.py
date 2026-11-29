@@ -8,6 +8,7 @@ import shutil
 import signal
 import unicodedata
 from collections.abc import Mapping
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -57,6 +58,26 @@ def sanitize_note(text: str, *, fallback: str) -> str:
         cut = safe[: _MAX_NOTE_CHARS - 3].rstrip()
         safe = f"{cut}..." if cut else fallback
     return safe
+
+
+def append_worktree_summary(note: str, summary: str | None) -> str:
+    """Append a worktree diff summary footer while keeping the note <= 4000 chars."""
+    if not summary or not summary.strip():
+        return note
+    footer = sanitize_note(summary, fallback="")
+    if not footer:
+        return note
+    if not note:
+        return footer
+    sep = "\n\n"
+    combined = f"{note}{sep}{footer}"
+    if len(combined) <= _MAX_NOTE_CHARS:
+        return combined
+    budget = _MAX_NOTE_CHARS - len(sep) - len(footer)
+    if budget <= 3:
+        return footer[:_MAX_NOTE_CHARS]
+    cut = note[: budget - 3].rstrip()
+    return f"{cut}...{sep}{footer}" if cut else footer
 
 
 def _extract_result_object(text: str) -> dict[str, Any] | None:
@@ -286,7 +307,17 @@ class ClaudeHandle:
             raw = self._result_path.read_bytes()
         except OSError:
             return info
-        return parse_claude_result(raw, info)
+        parsed = parse_claude_result(raw, info)
+        if parsed.reported_state is not None and self._worktree is not None:
+            summary = await self._worktrees.diff_summary(self._worktree)
+            if summary is not None:
+                parsed = replace(
+                    parsed,
+                    reported_note=append_worktree_summary(
+                        parsed.reported_note or "", summary
+                    ),
+                )
+        return parsed
 
     async def terminate(self) -> None:
         self._process.signal_group(signal.SIGTERM)

@@ -193,10 +193,12 @@ def test_claude_adapter_with_worktree_and_cost(
         assert run["state"] == "done"
         assert run["ended_by"] == "dispatcher"
         assert run["cost_usd"] == 0.123
-        assert run["note"] == "Committed e2e change cleanly."
+        branch = f"kaban/build/{card_id}/e2e-change-r1"
+        assert run["note"].startswith("Committed e2e change cleanly.\n\nBranch: ")
+        assert f"{branch} (1 commit)" in run["note"]
+        assert "e2e.txt" in run["note"]
         worktree_dir = folder.path / "state" / "worktrees" / f"build-{card_id}-r1"
         assert not worktree_dir.exists()
-        branch = f"kaban/build/{card_id}/e2e-change-r1"
         assert git(repo, "branch", "--list", branch) != ""
         assert git(repo, "show", f"{branch}:e2e.txt") == f"by {card_id}"
     finally:
@@ -258,11 +260,22 @@ def test_antigravity_adapter_with_worktree(real: RealServer, tmp_path: Path) -> 
         run = real.request("GET", f"{path}/runs/r1")
         assert run["state"] == "done"
         assert run["ended_by"] == "dispatcher"
-        assert run["note"] == "Committed antigravity e2e change cleanly."
+        branch = f"kaban/build/{card_id}/agy-e2e-r1"
+        assert run["note"].startswith(
+            "Committed antigravity e2e change cleanly.\n\nBranch: "
+        )
+        assert f"{branch} (1 commit)" in run["note"]
+        assert "agy-e2e.txt" in run["note"]
         worktree_dir = folder.path / "state" / "worktrees" / f"build-{card_id}-r1"
         assert not worktree_dir.exists()
-        branch = f"kaban/build/{card_id}/agy-e2e-r1"
         assert git(repo, "branch", "--list", branch) != ""
         assert git(repo, "show", f"{branch}:agy-e2e.txt") == f"by {card_id}"
+        runs_parent = folder.path / "state" / "runs" / "build" / card_id
+        run_dir = next(runs_parent.iterdir())
+        stream_events = [
+            json.loads(line)["event"]
+            for line in (run_dir / "antigravity-result.json").read_text().splitlines()
+        ]
+        assert stream_events == ["init", "step_update", "result"]
     finally:
         folder.stop_all()

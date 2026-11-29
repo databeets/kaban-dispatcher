@@ -11,7 +11,12 @@ import pytest
 
 from kaban_dispatcher.adapters.base import StartFailed
 from kaban_dispatcher.config import Profile
-from kaban_dispatcher.worktree import WorktreeManager, is_git_repo, resolve_repo
+from kaban_dispatcher.worktree import (
+    WorktreeInfo,
+    WorktreeManager,
+    is_git_repo,
+    resolve_repo,
+)
 
 
 def git(cwd: Path, *args: str) -> str:
@@ -231,3 +236,68 @@ def test_create_fails_on_unknown_base_branch(tmp_path: Path) -> None:
         asyncio.run(
             mgr.create(repo, tmp_path / "state", "build", "task-0001", "r1", "no-ref")
         )
+
+
+def test_diff_summary_commits_uncommitted_truncation_and_missing(
+    tmp_path: Path,
+) -> None:
+    repo = init_repo(tmp_path / "repo")
+    state_dir = tmp_path / "state"
+    mgr = WorktreeManager()
+
+    async def main() -> None:
+        info = await mgr.create(repo, state_dir, "build", "task-0001", "r1")
+
+        # 0 commits, clean tree.
+        empty = await mgr.diff_summary(info)
+        assert empty == f"Branch: {info.branch} (0 commits)"
+
+        # 1 commit adding a file.
+        (info.worktree / "alpha.txt").write_text("line1\nline2\n")
+        git(info.worktree, "add", "alpha.txt")
+        git(info.worktree, "commit", "-m", "add alpha")
+        one = await mgr.diff_summary(info)
+        assert one is not None
+        assert one.startswith(f"Branch: {info.branch} (1 commit)\n")
+        assert "alpha.txt" in one
+        assert "1 file changed" in one
+
+        # Uncommitted change appears in Uncommitted block.
+        (info.worktree / "wip.txt").write_text("draft\n")
+        dirty = await mgr.diff_summary(info)
+        assert dirty is not None
+        assert "Uncommitted:" in dirty
+        assert "?? wip.txt" in dirty
+
+        # Huge diff is truncated safely to <= 800 chars.
+        for i in range(40):
+            fname = f"very_long_module_name_number_{i:02d}_implementation.py"
+            (info.worktree / fname).write_text(f"val = {i}\n")
+        git(info.worktree, "add", ".")
+        git(info.worktree, "commit", "-m", "add many files")
+        huge = await mgr.diff_summary(info)
+        assert huge is not None
+        assert len(huge) <= 800
+        assert huge.endswith("...")
+        assert f"Branch: {info.branch} (2 commits)" in huge
+
+        # Missing or non-git worktree returns None without raising.
+        missing = WorktreeInfo(
+            repo=repo,
+            worktree=tmp_path / "no-such-dir",
+            branch="kaban/build/task-0009/r1",
+            base_commit=info.base_commit,
+        )
+        assert await mgr.diff_summary(missing) is None
+
+        plain = tmp_path / "plain"
+        plain.mkdir()
+        not_git = WorktreeInfo(
+            repo=repo,
+            worktree=plain,
+            branch="kaban/build/task-0009/r1",
+            base_commit=info.base_commit,
+        )
+        assert await mgr.diff_summary(not_git) is None
+
+    asyncio.run(main())

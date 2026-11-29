@@ -14,6 +14,7 @@ import pytest
 from kaban_dispatcher.adapters.base import ExitInfo, StartFailed
 from kaban_dispatcher.adapters.claude import (
     ClaudeAdapter,
+    append_worktree_summary,
     build_argv,
     parse_claude_result,
     sanitize_note,
@@ -113,12 +114,15 @@ if mode == "bad-chars":
     }))
     sys.exit(0)
 
+result_text = os.environ.get("FAKE_CLAUDE_RESULT", "Implemented changes cleanly.")
+if os.environ.get("FAKE_CLAUDE_RESULT_LEN"):
+    result_text = "R" * int(os.environ["FAKE_CLAUDE_RESULT_LEN"])
 print(json.dumps({
     "type": "result",
     "subtype": "success",
     "is_error": False,
     "total_cost_usd": float(os.environ.get("FAKE_CLAUDE_COST", "0.042")),
-    "result": os.environ.get("FAKE_CLAUDE_RESULT", "Implemented changes cleanly."),
+    "result": result_text,
 }))
 sys.exit(0)
 """
@@ -364,6 +368,21 @@ def test_sanitize_note_strips_cc_truncates_and_hides_tokens() -> None:
     assert sanitize_note("   \x00\x07  ", fallback="fallback") == "fallback"
 
 
+def test_append_worktree_summary_preserves_footer_within_cap() -> None:
+    token = make_token()
+    footer = (
+        "Branch: kaban/build/task-0001/r1 (1 commit)\n app.py | 4 ++++\n 1 file changed"
+    )
+    long_body = sanitize_note("m" * 5000, fallback="ok")
+    combined = append_worktree_summary(long_body, footer)
+    assert len(combined) <= 4000
+    assert combined.endswith(f"\n\n{footer}")
+    assert append_worktree_summary("hello", None) == "hello"
+    assert append_worktree_summary("hello", "   ") == "hello"
+    redacted = append_worktree_summary("ok", f"Branch: b\n{token}")
+    assert token not in redacted and "kaban_[hidden]" in redacted
+
+
 def test_argv_budget_precedence_and_flags(tmp_path: Path) -> None:
     (tmp_path / "skills").mkdir()
     fake = write_fake_claude(tmp_path)
@@ -535,7 +554,10 @@ def test_claude_dispatch_success_stderr_and_worktree_cleanup(
     run = kaban.runs("build", card)[0]
     assert run["state"] == "done"
     assert run["cost_usd"] == 0.042
-    assert run["note"] == "Implemented changes cleanly."
+    assert run["note"].startswith("Implemented changes cleanly.\n\nBranch: ")
+    assert f"kaban/build/{card}/feat-x-r1 (1 commit)" in run["note"]
+    assert "feature.txt" in run["note"]
+    assert len(run["note"]) <= 4000
 
     # Stderr did not corrupt claude-result.json, while output.log captured both.
     call = json.loads(next(records.glob("call-*.json")).read_text())
@@ -673,3 +695,36 @@ def test_claude_parallel_worktrees_on_same_repo(
     )
     branches = git(repo, "branch", "--list", "kaban/build/*").splitlines()
     assert len(branches) == 2
+
+
+def test_claude_worktree_summary_with_long_response_stays_within_cap(
+    kaban: FakeKaban, folder: Folder
+) -> None:
+    claude_board(kaban)
+    init_repo(folder.path / "repos" / "demo")
+    fake = write_fake_claude(folder.path)
+    folder.config(
+        profiles={
+            "claude-dev": {
+                "adapter": "claude",
+                "command": [str(fake)],
+                "reporter": "agent:claude-dev",
+                "repos_dir": str(folder.path / "repos"),
+                "worktree": True,
+                "cleanup_worktree": "on-done",
+                "env": {
+                    "FAKE_CLAUDE_COMMIT": "big-change.txt",
+                    "FAKE_CLAUDE_RESULT_LEN": "5000",
+                },
+            }
+        }
+    )
+    program = folder.run()
+    program.wait_line("sweep.finished", timeout=5)
+    card = kaban.card_in("build", "work", repo="demo")
+    wait_for(lambda: kaban.card_lane("build", card) == "review", timeout=8)
+    run = kaban.runs("build", card)[0]
+    assert run["state"] == "done"
+    assert len(run["note"]) <= 4000
+    assert f"Branch: kaban/build/{card}/r1 (1 commit)" in run["note"]
+    assert "big-change.txt" in run["note"]
