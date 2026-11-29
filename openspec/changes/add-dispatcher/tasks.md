@@ -98,6 +98,14 @@ A separate verifier writes the external black-box checks from the scenarios in `
 - [x] 12.8 Every folder the dispatcher creates under `state_dir` with mode 0700; verify a program test started with umask 022
 - [x] 12.9 The quality gate passes twice on the final tree
 
+## 13. Third code review follow-up (spec amended in 3f095d2)
+
+- [x] 13.1 Records left from an earlier life: every record in `processes/` read before the start-up sweep; an open run of its own is left to the sweep, any other record has its matching command ended (`command.stopping` `restarted`) and is removed, and passing trouble keeps it for the next sweep; the record holds `board`, `card`, `run`, `pgid`, `start_time` (epoch seconds) and `max_seconds`; verify program tests for a run the owner ended meanwhile and a command that reported and kept running
+- [x] 13.2 A group whose first process has exited is ended only when a member started between `start_time` and `start_time` plus `max_seconds`; otherwise `command.record-dropped` `no-match`; verify a program test with members started too late
+- [x] 13.3 A record naming the dispatcher's own group, its own id or its parent's group is invalid (`command.record-dropped` `invalid`) and its run handled as without a record; verify a program test
+- [x] 13.4 A refused catch-up read logged once per run, and `command.start-cancelled` when a cancel during the start kills the new group; verify program and unit tests
+- [x] 13.5 The quality gate passes twice on the final tree
+
 ## Workflow follow-up
 
 - The verifier writes the black-box checks for the seven specs in the checks repository and runs them against the build.

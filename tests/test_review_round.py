@@ -31,7 +31,10 @@ def test_the_process_is_recorded(build: FakeKaban, folder: Folder) -> None:
     assert not (Path(start["env"]["KABAN_RUN_DIR"]) / "process.json").exists()
     data = json.loads(record.read_text())
     assert data["pgid"] == start["pgid"]
-    assert isinstance(data["start_time"], str) and data["start_time"]
+    assert isinstance(data["start_time"], float)
+    assert abs(data["start_time"] - start["time"]) < 2
+    assert data["max_seconds"] == 21  # timeout 20 plus kill_grace 1
+    assert (data["board"], data["card"], data["run"]) == ("build", card, "r1")
 
 
 def test_the_old_command_is_ended_at_the_next_start(

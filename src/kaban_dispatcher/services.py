@@ -2,7 +2,7 @@
 
 import asyncio
 import time
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Hashable
 from dataclasses import dataclass, field
 from typing import TypedDict
 
@@ -100,6 +100,7 @@ class Services:
         board: str | None = None,
         card: str | None = None,
         run: str | None = None,
+        once: Hashable | None = None,
     ) -> T | None:
         """A read: retried on passing trouble, None for a 404 (gone).
 
@@ -111,7 +112,8 @@ class Services:
         except Refused as error:
             if error.status == 404:
                 return None
-            self.request_failed(error, None, board=board, card=card, run=run)
+            if once is None or self.log.once(("read-refused", once)):
+                self.request_failed(error, None, board=board, card=card, run=run)
             raise ReadRefused(error) from None
 
     def seconds_left(self) -> float | None:

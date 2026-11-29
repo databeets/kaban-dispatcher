@@ -1,6 +1,7 @@
 """A started command: its own process group, its output file and its exit."""
 
 import asyncio
+import calendar
 import contextlib
 import ctypes
 import json
@@ -13,19 +14,21 @@ import sys
 import threading
 import time
 from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass
 from pathlib import Path
+from typing import TypeGuard
 
-from kaban_dispatcher.adapters.base import ExitInfo
+from kaban_dispatcher.adapters.base import ExitInfo, InvalidRecord
 
 _CHUNK = 64 * 1024
 
 
-def start_time(pid: int) -> str | None:
-    """The process's start time as the system reports it, or None if not running.
+def start_time(pid: int) -> float | None:
+    """The process's start, in seconds since the Unix epoch, or None if not running.
 
     To the microsecond where the system gives it (macOS through `sysctl`, Linux
     through `/proc`), so that a process id reused within the same second does not
-    match; `ps -o lstart=` (to the second) elsewhere. Compared only for equality.
+    match; `ps -o lstart=` (to the second) elsewhere.
     """
     if sys.platform == "darwin":
         return _darwin_start_time(pid)
@@ -34,14 +37,20 @@ def start_time(pid: int) -> str | None:
     return _ps_start_time(pid)
 
 
-# sysctl names: CTL_KERN, KERN_PROC, KERN_PROC_PID.
+# sysctl names: CTL_KERN, KERN_PROC, KERN_PROC_PID and KERN_PROC_PGRP.
 _KERN_PROC_PID = (1, 14, 1)
+_KERN_PROC_PGRP = (1, 14, 2)
 # The size of `struct kinfo_proc` on 64-bit macOS; its first field is
 # `struct extern_proc`, whose first field is the start time as a `struct timeval`.
 _KINFO_PROC_SIZE = 648
 
 
-def _darwin_start_time(pid: int) -> str | None:
+def _timeval_seconds(raw: bytes, offset: int) -> float | None:
+    seconds, micros = struct.unpack_from("=qi", raw, offset)
+    return None if seconds == 0 else round(seconds + micros / 1_000_000, 6)
+
+
+def _darwin_start_time(pid: int) -> float | None:
     libc = ctypes.CDLL(None, use_errno=True)
     names = (ctypes.c_int * 4)(*_KERN_PROC_PID, pid)
     buffer = ctypes.create_string_buffer(_KINFO_PROC_SIZE)
@@ -50,22 +59,83 @@ def _darwin_start_time(pid: int) -> str | None:
         return None
     if size.value < 16:
         return None  # no such process
-    seconds, micros = struct.unpack_from("=qi", buffer.raw, 0)
-    if seconds == 0:
-        return None
-    return f"{seconds}.{micros:06d}"
+    return _timeval_seconds(buffer.raw, 0)
 
 
-def _linux_start_time(pid: int) -> str | None:
+def group_start_times(pgid: int) -> list[float]:
+    """The start times of the members of a process group, as `start_time` gives."""
+    if sys.platform == "darwin":
+        return _darwin_group_start_times(pgid)
+    if sys.platform.startswith("linux"):
+        return _linux_group_start_times(pgid)
+    return []
+
+
+def _darwin_group_start_times(pgid: int) -> list[float]:
+    libc = ctypes.CDLL(None, use_errno=True)
+    names = (ctypes.c_int * 4)(*_KERN_PROC_PGRP, pgid)
+    size = ctypes.c_size_t(0)
+    if libc.sysctl(names, 4, None, ctypes.byref(size), None, 0) != 0:
+        return []
+    room = size.value + 8 * _KINFO_PROC_SIZE  # the group may grow meanwhile
+    buffer = ctypes.create_string_buffer(room)
+    size = ctypes.c_size_t(room)
+    if libc.sysctl(names, 4, buffer, ctypes.byref(size), None, 0) != 0:
+        return []
+    times = []
+    for offset in range(0, size.value - _KINFO_PROC_SIZE + 1, _KINFO_PROC_SIZE):
+        seconds = _timeval_seconds(buffer.raw, offset)
+        if seconds is not None:
+            times.append(seconds)
+    return times
+
+
+def _linux_boot_time() -> float | None:
     try:
-        text = Path(f"/proc/{pid}/stat").read_text()
+        for line in Path("/proc/stat").read_text().splitlines():
+            if line.startswith("btime "):
+                return float(line.split()[1])
+    except OSError, ValueError:
+        return None
+    return None
+
+
+def _linux_stat(text: str) -> list[str]:
+    return text[text.rfind(")") + 2 :].split()
+
+
+def _linux_seconds(ticks: str) -> float | None:
+    boot = _linux_boot_time()
+    if boot is None:
+        return None
+    return round(boot + int(ticks) / os.sysconf("SC_CLK_TCK"), 6)
+
+
+def _linux_start_time(pid: int) -> float | None:
+    try:
+        fields = _linux_stat(Path(f"/proc/{pid}/stat").read_text())
     except OSError:
         return None
-    fields = text[text.rfind(")") + 2 :].split()
-    return f"ticks:{fields[19]}" if len(fields) > 19 else None
+    return _linux_seconds(fields[19]) if len(fields) > 19 else None
 
 
-def _ps_start_time(pid: int) -> str | None:
+def _linux_group_start_times(pgid: int) -> list[float]:
+    times = []
+    for entry in Path("/proc").iterdir():
+        if not entry.name.isdigit():
+            continue
+        try:
+            fields = _linux_stat((entry / "stat").read_text())
+        except OSError:
+            continue
+        if len(fields) > 19 and fields[2] == str(pgid):
+            seconds = _linux_seconds(fields[19])
+            if seconds is not None:
+                times.append(seconds)
+    return times
+
+
+def _ps_start_time(pid: int) -> float | None:
     env = {"PATH": os.environ.get("PATH", os.defpath), "LC_ALL": "C", "TZ": "UTC"}
     try:
         done = subprocess.run(
@@ -79,17 +149,48 @@ def _ps_start_time(pid: int) -> str | None:
     except OSError, subprocess.SubprocessError:
         return None
     text = " ".join(done.stdout.split())
-    return text if done.returncode == 0 and text else None
+    if done.returncode != 0 or not text:
+        return None
+    try:
+        return float(calendar.timegm(time.strptime(text, "%a %b %d %H:%M:%S %Y")))
+    except ValueError:
+        return None
 
 
-def write_record(path: Path, pgid: int, started: str) -> None:
-    """Record the command's process group and start time (mode 0600).
+def own_groups() -> set[int]:
+    """Process groups a record may never name: the dispatcher's own and its parent's."""
+    groups = {os.getpgrp(), os.getpid()}
+    with contextlib.suppress(OSError):
+        groups.add(os.getpgid(os.getppid()))
+    return groups
 
-    The folder of the records is made (mode 0700) when it is missing.
-    """
+
+@dataclass(frozen=True)
+class Record:
+    """A process record: the command's group, its start, and how long it may run."""
+
+    pgid: int
+    start_time: float
+    max_seconds: float
+    board: str
+    card: str
+    run: str
+
+
+def write_record(path: Path, record: Record) -> None:
+    """Write a process record (mode 0600); its folder is made (0700) when missing."""
     with contextlib.suppress(FileExistsError):
         os.mkdir(path.parent, 0o700)
-    data = json.dumps({"pgid": pgid, "start_time": started}).encode()
+    data = json.dumps(
+        {
+            "board": record.board,
+            "card": record.card,
+            "run": record.run,
+            "pgid": record.pgid,
+            "start_time": record.start_time,
+            "max_seconds": record.max_seconds,
+        }
+    ).encode()
     flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW
     fd = os.open(path, flags, 0o600)
     try:
@@ -99,26 +200,44 @@ def write_record(path: Path, pgid: int, started: str) -> None:
         os.close(fd)
 
 
-def read_record(path: Path) -> tuple[int, str] | None:
-    """The recorded process group and start time, read without following a link."""
+def read_record(path: Path) -> Record | None:
+    """The record at `path`, read without following a link; None when there is none.
+
+    Raise `InvalidRecord` for one whose fields are wrong, or whose `pgid` is not
+    above 1 or names the dispatcher's own group, its own id or its parent's group.
+    """
     try:
         fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     except OSError:
         return None
     try:
         if not stat.S_ISREG(os.fstat(fd).st_mode):
-            return None
+            raise InvalidRecord("not a regular file")
         data = json.loads(os.read(fd, 4096))
-        pgid, started = data["pgid"], data["start_time"]
-    except OSError, ValueError, KeyError, TypeError:
-        return None
+    except (OSError, ValueError) as error:
+        raise InvalidRecord(str(error)) from None
     finally:
         os.close(fd)
-    if type(pgid) is not int or pgid <= 1 or not isinstance(started, str):
-        return None
-    if not started:
-        return None
-    return pgid, started
+    if not isinstance(data, dict):
+        raise InvalidRecord("not an object")
+    pgid, started, limit = (
+        data.get("pgid"),
+        data.get("start_time"),
+        data.get("max_seconds"),
+    )
+    names = [data.get(key) for key in ("board", "card", "run")]
+    if type(pgid) is not int or pgid <= 1 or pgid in own_groups():
+        raise InvalidRecord("its pgid cannot be the command's")
+    if not (_number(started) and _number(limit)):
+        raise InvalidRecord("no start_time or max_seconds")
+    if not all(isinstance(name, str) and name for name in names):
+        raise InvalidRecord("no board, card or run")
+    board, card, run = (str(name) for name in names)
+    return Record(pgid, float(started), float(limit), board, card, run)
+
+
+def _number(value: object) -> TypeGuard[float]:
+    return type(value) in (int, float)
 
 
 def group_alive(pgid: int) -> bool:
@@ -211,6 +330,7 @@ class Process:
         output_limit: int,
         on_truncated: Callable[[], None],
         on_started: Callable[[int], None] = lambda pid: None,
+        on_cancelled: Callable[[int], None] = lambda pid: None,
     ) -> Process:
         """Start the command; raise `OSError` when it cannot start.
 
@@ -263,6 +383,8 @@ class Process:
             with contextlib.suppress(ProcessLookupError, PermissionError):
                 os.killpg(proc.pid, signal.SIGKILL)
             os.close(read_fd)
+            if cancelled:
+                on_cancelled(proc.pid)
             raise
 
     async def wait(self) -> ExitInfo:

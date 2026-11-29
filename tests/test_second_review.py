@@ -6,6 +6,7 @@ import contextlib
 import os
 import signal
 import stat
+import subprocess
 import time
 from pathlib import Path
 from typing import Any
@@ -159,6 +160,7 @@ def test_a_cancelled_start_ends_the_process(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     spawned: list[asyncio.subprocess.Process] = []
+    cancelled: list[int] = []
     original = asyncio.create_subprocess_exec
 
     async def spawn(*args: Any, **kwargs: Any) -> asyncio.subprocess.Process:
@@ -173,7 +175,13 @@ def test_a_cancelled_start_ends_the_process(
     async def main() -> None:
         task = asyncio.ensure_future(
             Process.start(
-                ["sleep", "30"], tmp_path, dict(os.environ), output, 1024, print
+                ["sleep", "30"],
+                tmp_path,
+                dict(os.environ),
+                output,
+                1024,
+                print,
+                on_cancelled=cancelled.append,
             )
         )
         await asyncio.sleep(0)
@@ -182,6 +190,7 @@ def test_a_cancelled_start_ends_the_process(
             await task
         assert spawned, "the process was started"
         await asyncio.wait_for(spawned[0].wait(), 5)
+        assert cancelled == [spawned[0].pid]  # the line command.start-cancelled
 
     try:
         asyncio.run(main())
@@ -330,3 +339,136 @@ def test_folders_under_the_state_directory_are_private(
         state / "processes",
     ):
         assert stat.S_IMODE(path.stat().st_mode) == 0o700, path
+
+
+# -- the third review: records left from an earlier life ---------------------------
+
+
+def test_a_command_whose_run_the_owner_ended_meanwhile(
+    build: FakeKaban, folder: Folder
+) -> None:
+    card, start = killed_with_its_command(build, folder)
+    build.report("build", card, "r1", "failed", actor="owner", note="Stop.")
+    again = folder.run(name="again")
+    signals = wait_for(lambda: folder.standin.signals(start["pid"]), timeout=5)
+    assert signals[0][0] == "SIGTERM"
+    wait_for(lambda: not group_alive(start["pgid"]), timeout=5)
+    wait_for(lambda: not record_of(folder, card).exists(), timeout=3)
+    run = build.runs("build", card)[0]
+    assert (run["note"], run["ended_by"]) == ("Stop.", "owner")
+    line = again.wait_line("command.stopping", card=card)
+    assert line["reason"] == "restarted"
+
+
+def test_a_command_that_reported_and_kept_running(
+    build: FakeKaban, folder: Folder
+) -> None:
+    program = started(folder, plan="report:done;sleep", timing={"exit_grace": 30})
+    card = build.card_in("build", "work")
+    wait_for(lambda: [r for r in build.runs("build", card) if r["state"] == "done"])
+    start = wait_for(lambda: folder.standin.start_of(card))
+    wait_for(record_of(folder, card).exists)
+    assert build.card_lane("build", card) == "work"
+    program.signal(signal.SIGKILL)
+    program.wait(timeout=5)
+    folder.run(name="again")
+    signals = wait_for(lambda: folder.standin.signals(start["pid"]), timeout=5)
+    assert signals[0][0] == "SIGTERM"
+    wait_for(lambda: not group_alive(start["pgid"]), timeout=5)
+    wait_for(lambda: build.card_lane("build", card) == "review", timeout=5)
+    assert not record_of(folder, card).exists()
+    run = build.runs("build", card)[0]
+    assert (run["state"], run["ended_by"]) == ("done", "agent:stand-in")
+
+
+def own_claimed_run(build: FakeKaban) -> str:
+    card: str = build.card_in("build", "work")
+    build.claim("build", card, actor="dispatcher")
+    return card
+
+
+def write_record(folder: Folder, card: str, pgid: int, start_time: float) -> Path:
+    import json
+
+    record = record_of(folder, card)
+    record.parent.mkdir(parents=True, exist_ok=True)
+    data = {
+        "board": "build",
+        "card": card,
+        "run": "r1",
+        "pgid": pgid,
+        "start_time": start_time,
+        "max_seconds": 21,
+    }
+    record.write_text(json.dumps(data))
+    return record
+
+
+def test_a_group_whose_members_started_too_late_is_left_alone(
+    build: FakeKaban, folder: Folder
+) -> None:
+    from kaban_dispatcher.process import group_start_times
+
+    card = own_claimed_run(build)
+    leader = subprocess.Popen(
+        ["/bin/sh", "-c", "sleep 30 >/dev/null 2>&1 & echo $!"],
+        stdout=subprocess.PIPE,
+        text=True,
+        start_new_session=True,
+    )
+    member = int(leader.communicate(timeout=5)[0])
+    try:
+        (member_start,) = group_start_times(leader.pid)
+        record = write_record(folder, card, leader.pid, member_start - 86_400)
+        program = started(folder)
+        wait_for(lambda: build.runs("build", card)[0]["state"] == "failed", timeout=5)
+        os.kill(member, 0)  # still running, and it got no signal
+        assert not record.exists()
+        (line,) = program.events("command.record-dropped")
+        assert line["reason"] == "no-match"
+        assert "restarted" in build.runs("build", card)[0]["note"]
+    finally:
+        with contextlib.suppress(ProcessLookupError):
+            os.killpg(leader.pid, signal.SIGKILL)
+
+
+def test_a_record_naming_the_group_the_dispatcher_runs_in(
+    build: FakeKaban, folder: Folder
+) -> None:
+    from kaban_dispatcher.process import start_time
+
+    card = own_claimed_run(build)
+    own_start = start_time(os.getpid())
+    assert own_start is not None
+    record = write_record(folder, card, os.getpgrp(), own_start)
+    program = started(folder)
+    wait_for(lambda: build.runs("build", card)[0]["state"] == "failed", timeout=5)
+    assert not record.exists()
+    (line,) = program.events("command.record-dropped")
+    assert line["reason"] == "invalid"
+    assert program.events("command.stopping") == []
+    assert program.proc.poll() is None
+    assert "restarted" in build.runs("build", card)[0]["note"]
+
+
+def test_a_refused_catch_up_read_is_logged_once(
+    build: FakeKaban, folder: Folder
+) -> None:
+    card = build.card_in("build", "work")
+    build.claim("build", card, actor="dispatcher", reporter="agent:stand-in")
+    build.report("build", card, "r1", "done", actor="agent:stand-in")
+    path = f"/api/v1/boards/build/cards/{card}/runs/r1"
+
+    def hook(request: Request) -> Respond | None:
+        if request.method == "GET" and request.path == path:
+            return Respond(403, {"error": "not allowed"})
+        return None
+
+    build.hook = hook
+    program = started(folder)
+    wait_for(lambda: len(program.events("sweep.finished")) >= 4, timeout=7)
+    lines = program.events("request.failed", path=path)
+    assert [line["status"] for line in lines] == [403]
+    assert len(build.seen("GET", path)) >= 3  # still tried at each sweep
+    assert build.card_lane("build", card) == "work"
+    assert program.proc.poll() is None

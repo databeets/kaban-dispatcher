@@ -9,6 +9,7 @@ from collections.abc import Coroutine
 from pathlib import Path
 from typing import Any
 
+from kaban_dispatcher.adapters.base import InvalidRecord
 from kaban_dispatcher.errors import ReadRefused, Refused, TokenRefused, Transient
 from kaban_dispatcher.held_run import LOST, RESTARTED, Cause, HeldRun, report_failed
 from kaban_dispatcher.model import (
@@ -77,6 +78,8 @@ class Dispatcher:
         self.claiming: set[CardKey] = set()
         self.attempted: set[VisitKey] = set()
         self.given_up: set[VisitKey] = set()  # claims that met trouble twice
+        self.pending_records: set[str] = set()  # records kept for passing trouble
+        self._records_read = False
         self.caught_up: set[RunKey] = set()
         self.lost_reported: set[RunKey] = set()
         self.workflows: dict[str, Workflow] = {}
@@ -311,6 +314,12 @@ class Dispatcher:
     async def sweep(self, trigger: str, boards: set[str] | None) -> None:
         log = self.s.log
         log.emit("sweep.started", f"sweep ({trigger})", trigger=trigger)
+        if trigger == "start" and not self._records_read:
+            # After the stream is connected, before the start-up sweep's claims.
+            self._records_read = True
+            await self.clear_records()
+        elif self.pending_records:
+            await self.clear_records(set(self.pending_records))
         try:
             claimed = await self._sweep(trigger, boards)
         except _SweepFailed:
@@ -445,11 +454,90 @@ class Dispatcher:
             record = process_record_path(self.s.settings.state_dir, board, card, run)
         except OSError:
             return
-        pgid = await self.s.adapter.leftover(record)
-        if pgid is not None:
-            await self._end_group(board, card, run, reason, pgid)
+        await self._end_record(record, board, card, run, reason)
+
+    def _drop_record(
+        self,
+        record: Path,
+        reason: str,
+        where: tuple[str | None, str | None, str | None],
+    ) -> None:
+        board, card, run = where
+        texts = {
+            "invalid": "the process record cannot name the command; dropped",
+            "no-match": "the process record names a group the command cannot have "
+            "started; left alone, and the record dropped",
+        }
+        self.s.log.emit(
+            "command.record-dropped",
+            texts[reason],
+            board=board,
+            card=card,
+            run=run,
+            reason=reason,
+        )
         with contextlib.suppress(OSError):
             record.unlink()
+
+    async def _end_record(
+        self, record: Path, board: str, card: str, run: str, reason: str
+    ) -> None:
+        """End the group a record names when it is the command's; remove the record."""
+        try:
+            found = await self.s.adapter.leftover(record)
+        except InvalidRecord:
+            self._drop_record(record, "invalid", (board, card, run))
+            return
+        if found.pgid is not None:
+            await self._end_group(board, card, run, reason, found.pgid)
+        elif found.no_match:
+            self._drop_record(record, "no-match", (board, card, run))
+            return
+        with contextlib.suppress(OSError):
+            record.unlink()
+
+    async def clear_records(self, only: set[str] | None = None) -> None:
+        """Records left from an earlier life, read before the start-up sweep.
+
+        A record whose run is open and its own is left to the sweep's lost-run
+        rule. For any other (ended, another claimer's, its card, board or run gone)
+        the recorded command is ended when it matches, and the record removed. A
+        run that cannot be read for passing trouble keeps its record for the next
+        sweep. The file name is never parsed: the record names its run.
+        """
+        folder = self.s.settings.state_dir / "processes"
+        try:
+            names = sorted(os.listdir(folder))
+        except OSError:
+            return
+        for name in names:
+            if only is not None and name not in only:
+                continue
+            path = folder / name
+            try:
+                named = self.s.adapter.record_run(path)
+            except InvalidRecord:
+                self._drop_record(path, "invalid", (None, None, None))
+                continue
+            if named is None:
+                continue
+            board, card, run = named
+            held = self.held.get((board, card))
+            if held is not None and held.run_id == run:
+                continue
+            try:
+                found = await self.s.api.run(board, card, run)
+            except Transient as error:
+                self.s.request_failed(error, None, board=board, card=card, run=run)
+                self.pending_records.add(name)
+                continue
+            except Refused:
+                found = None  # any refusal: the run counts as gone
+            self.pending_records.discard(name)
+            mine = found is not None and found.claimed_by == self.s.settings.actor
+            if found is not None and found.open and mine:
+                continue  # the lost-run rule ends it, then reports the run
+            await self._end_record(path, board, card, run, "restarted")
 
     async def _end_group(
         self, board: str, card: str, run: str, reason: str, pgid: int
@@ -604,7 +692,11 @@ class Dispatcher:
         api = self.s.api
         try:
             run = await self.s.read(
-                lambda: api.run(board, card, run_id), board=board, card=card, run=run_id
+                lambda: api.run(board, card, run_id),
+                board=board,
+                card=card,
+                run=run_id,
+                once=("catch-up", board, card, run_id),  # logged once per run
             )
         except ReadRefused:
             self.caught_up.discard((board, card, run_id))  # the next sweep tries again

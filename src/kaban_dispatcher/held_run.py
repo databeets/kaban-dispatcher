@@ -333,6 +333,7 @@ class HeldRun:
             server_url=services.settings.server.base_url,
             reporter_token=services.secrets.reporter_tokens.get(self.profile.name),
             process_record=self.record_path(),
+            max_seconds=self.profile.timeout + services.settings.timing.kill_grace,
         )
         try:
             handle = await services.adapter.start(ctx)

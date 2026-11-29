@@ -10,6 +10,7 @@ from kaban_dispatcher.adapters.base import (
     Adapter,
     ExitInfo,
     Handle,
+    Leftover,
     RunContext,
 )
 from kaban_dispatcher.adapters.command import (
@@ -41,8 +42,11 @@ class RecordingHandle:
 
 
 class RecordingAdapter:
-    async def leftover(self, run_dir: Path) -> int | None:
+    def record_run(self, record: Path) -> tuple[str, str, str] | None:
         return None
+
+    async def leftover(self, record: Path) -> Leftover:
+        return Leftover()
 
     async def end_leftover(self, pgid: int, grace: float) -> bool:
         return False

@@ -8,7 +8,7 @@ from collections.abc import Mapping
 from decimal import Decimal
 from pathlib import Path
 
-from kaban_dispatcher.adapters.base import ExitInfo, RunContext, StartFailed
+from kaban_dispatcher.adapters.base import ExitInfo, Leftover, RunContext, StartFailed
 from kaban_dispatcher.config import (
     PLACEHOLDERS,
     ConfigError,
@@ -18,8 +18,10 @@ from kaban_dispatcher.config import (
 from kaban_dispatcher.log import Log
 from kaban_dispatcher.process import (
     Process,
+    Record,
     end_group,
     group_alive,
+    group_start_times,
     read_record,
     start_time,
     write_record,
@@ -166,7 +168,10 @@ class CommandAdapter:
             try:
                 if started is None:
                     raise OSError("the process's start time could not be read")
-                write_record(ctx.process_record, pid, started)
+                write_record(
+                    ctx.process_record,
+                    Record(pid, started, ctx.max_seconds, ctx.board, ctx.card, ctx.run),
+                )
             except OSError as error:
                 self._log.emit(
                     "command.record-failed",
@@ -177,6 +182,15 @@ class CommandAdapter:
                     run=ctx.run,
                 )
 
+        def cancelled(pid: int) -> None:
+            self._log.emit(
+                "command.start-cancelled",
+                f"the start was cancelled; the new process group {pid} was killed",
+                board=ctx.board,
+                card=ctx.card,
+                run=ctx.run,
+            )
+
         try:
             process = await Process.start(
                 argv,
@@ -186,6 +200,7 @@ class CommandAdapter:
                 ctx.profile.output_limit,
                 truncated,
                 on_started=record,
+                on_cancelled=cancelled,
             )
         except OSError as error:
             reason = error.strerror or str(error) or type(error).__name__
@@ -203,21 +218,29 @@ class CommandAdapter:
         )
         return CommandHandle(process, kill_wait=1.0)
 
-    async def leftover(self, record: Path) -> int | None:
+    def record_run(self, record: Path) -> tuple[str, str, str] | None:
+        found = read_record(record)
+        return None if found is None else (found.board, found.card, found.run)
+
+    async def leftover(self, record: Path) -> Leftover:
         found = read_record(record)
         if found is None:
-            return None
-        pgid, started = found
+            return Leftover()
+        pgid = found.pgid
         if not group_alive(pgid):
-            return None
+            return Leftover()
         now = await asyncio.to_thread(start_time, pgid)
-        if now is None:
-            # No process has the id, but its group has members: an id is not
-            # given to a new process while a group of that id exists.
-            return pgid
-        if now != started:
-            return None  # the id was reused: someone else's process
-        return pgid
+        if now is not None:
+            # The id was reused when the start time differs: someone else's.
+            return Leftover(pgid if now == found.start_time else None)
+        # No process has the id but its group has members. They are the command's
+        # only if one of them started while the command could be alive; a member
+        # whose start time cannot be read does not count.
+        latest = found.start_time + found.max_seconds
+        members = await asyncio.to_thread(group_start_times, pgid)
+        if any(found.start_time <= member <= latest for member in members):
+            return Leftover(pgid)
+        return Leftover(no_match=True)
 
     async def end_leftover(self, pgid: int, grace: float) -> bool:
         return await end_group(pgid, grace)
