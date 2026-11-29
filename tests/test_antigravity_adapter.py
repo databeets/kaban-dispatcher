@@ -400,6 +400,21 @@ def test_parse_antigravity_result_variants() -> None:
     assert ok_empty.reported_note == "Completed by antigravity."
     assert ok_empty.cost_usd is None
 
+    # Empty response on SUCCESS with denied_actions reports failed.
+    denied = parse_antigravity_result(
+        json.dumps(
+            {
+                "status": "SUCCESS",
+                "response": "",
+                "denied_actions": [{"action": "command", "display_name": "Bash"}],
+            }
+        ).encode(),
+        ok_base,
+    )
+    assert denied.reported_state == "failed"
+    assert denied.reported_note == "Antigravity stopped with denied actions: Bash"
+    assert denied.cost_usd is None
+
     # ERROR payload reports failed with sanitized error text.
     err_base = ExitInfo(exit_status=1, signal=None, seconds=0.8)
     err = parse_antigravity_result(

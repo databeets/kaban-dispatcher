@@ -64,6 +64,15 @@ def _extract_result_object(text: str) -> dict[str, Any] | None:
     return None
 
 
+def _denied_action_label(item: Any) -> str:
+    if isinstance(item, Mapping):
+        for key in ("display_name", "action"):
+            val = item.get(key)
+            if isinstance(val, str) and val.strip():
+                return val.strip()
+    return str(item)
+
+
 def parse_antigravity_result(raw: bytes, info: ExitInfo) -> ExitInfo:
     """Parse `agy -p --output-format json` stdout into `ExitInfo` fields."""
     if info.signal is not None:
@@ -80,10 +89,19 @@ def parse_antigravity_result(raw: bytes, info: ExitInfo) -> ExitInfo:
     response_text = response_raw if isinstance(response_raw, str) else ""
     error_raw = payload.get("error")
     error_text = error_raw if isinstance(error_raw, str) else ""
+    denied = payload.get("denied_actions")
 
     if info.exit_status == 0 and status == "SUCCESS":
-        state = "done"
-        note = sanitize_note(response_text, fallback="Completed by antigravity.")
+        if isinstance(denied, list) and len(denied) > 0 and not response_text.strip():
+            names = [_denied_action_label(item) for item in denied]
+            state = "failed"
+            note = sanitize_note(
+                f"Antigravity stopped with denied actions: {', '.join(names)}",
+                fallback="Antigravity stopped with denied actions.",
+            )
+        else:
+            state = "done"
+            note = sanitize_note(response_text, fallback="Completed by antigravity.")
     else:
         state = "failed"
         fallback = (
