@@ -28,10 +28,11 @@ MAX_EXPECTED_SECONDS = 14_400.0
 _MAX_ETA_NOTE_CHARS = 200
 _WHITESPACE = re.compile(r"\s+")
 
-_FAST_LANES = frozenset({"propose", "plan", "review", "triage"})
-_BUILD_LANES = frozenset({"implement", "build", "fix", "verify"})
-_FAST_DEFAULT_SECONDS = 360.0
-_BUILD_DEFAULT_SECONDS = 900.0
+_LANE_DEFAULT_SECONDS: dict[str, float] = {
+    **{lane: 300.0 for lane in ("land",)},
+    **{lane: 360.0 for lane in ("propose", "plan", "review", "triage")},
+    **{lane: 900.0 for lane in ("implement", "build", "fix", "verify")},
+}
 _FALLBACK_DEFAULT_SECONDS = 600.0
 
 
@@ -179,11 +180,7 @@ class EtaHistory:
                 return max(MIN_EXPECTED_SECONDS, min(MAX_EXPECTED_SECONDS, med))
         if default_override is not None:
             return float(default_override)
-        if lane in _FAST_LANES:
-            return _FAST_DEFAULT_SECONDS
-        if lane in _BUILD_LANES:
-            return _BUILD_DEFAULT_SECONDS
-        return _FALLBACK_DEFAULT_SECONDS
+        return _LANE_DEFAULT_SECONDS.get(lane, _FALLBACK_DEFAULT_SECONDS)
 
 
 def estimate_running(

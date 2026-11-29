@@ -77,6 +77,12 @@ def test_eta_history_cold_start_defaults_and_override(tmp_path: Path) -> None:
     assert history.expected_seconds("implement", "p", default_override=420.0) == 420.0
 
 
+def test_eta_history_land_lane_default(tmp_path: Path) -> None:
+    history = EtaHistory(tmp_path / "eta-history.json")
+    assert history.expected_seconds("land", "p") == 300.0
+    assert history.expected_seconds("land", "p", default_override=180.0) == 180.0
+
+
 def test_eta_history_persistence_median_window_and_clamping(tmp_path: Path) -> None:
     path = tmp_path / "state" / "eta-history.json"
     history = EtaHistory(path)
