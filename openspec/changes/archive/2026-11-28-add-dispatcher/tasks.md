@@ -65,7 +65,7 @@ A separate verifier writes the external black-box checks from the scenarios in `
 ## 10. Integration
 
 - [x] 10.1 Run the whole flow against the stand-in server as a program test: a card moved into the served lane is claimed once, the stand-in command gets its arguments, environment and run folder, reports `done`, and the card is moved to the lane `outcomes` name; then the same for `needs-input` and `failed`, a hanging command, two dispatchers, a dispatcher started after the moves, and a stop and restart leaving no run open and no command running; verify all pass in one `uv run pytest` run within 3 minutes
-- [ ] 10.2 Add the optional end-to-end test against a real Kaban server started by the command in `KABAN_SERVER_CMD`, skipped when it is unset, covering one card from claim to the `done` move with identity off and once with identity on; verify it passes with a local Kaban checkout and is skipped without one
+- [x] 10.2 Add the optional end-to-end test against a real Kaban server started by the command in `KABAN_SERVER_CMD`, skipped when it is unset, covering one card from claim to the `done` move with identity off and once with identity on; verify it passes with a local Kaban checkout and is skipped without one (Run by the orchestrator at acceptance on 2026-11-28 against a Kaban server build with runs: 2 passed, identity off and on.)
 - [x] 10.3 Run the quality gate and confirm that no file of the repository holds an absolute local path, a token, or a name of a person or employer (a test, excluding itself, greps the tracked files for `/Users/`, `/home/` and the token pattern); verify the gate passes
 
 ## 11. Code review follow-up (spec amended in b6caa70)
