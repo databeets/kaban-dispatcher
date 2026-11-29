@@ -40,6 +40,8 @@ def test_parser_and_forwarded_events() -> None:
         f"event: card.moved\nid: 1\ndata: {json.dumps(first)}\n\n"
         ": a comment\n"
         "event: card.commented\ndata: {}\n\n"
+        'event: card.eta\ndata: {"kind": "card.eta", "board": "build", '
+        '"card": "task-0001", "eta_status": "on-track"}\n\n'
         "event: run.changed\r\nid: 2\r\n"
         'data: {"kind": "run.changed",\r\ndata: "board": "build",\r\n'
         'data: "card": "task-0001"}\r\n\r\n'
@@ -49,9 +51,10 @@ def test_parser_and_forwarded_events() -> None:
         "stream.ping",
         "card.moved",
         "card.commented",
+        "card.eta",
         "run.changed",
     ]
-    assert messages[3].data.count("\n") == 2
+    assert messages[4].data.count("\n") == 2
     events = [event for m in messages if (event := event_of(m)) is not None]
     assert events == [first, second]
 

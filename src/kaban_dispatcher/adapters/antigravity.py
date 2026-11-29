@@ -11,6 +11,7 @@ from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
+from kaban_dispatcher.activity import ActivityTracker
 from kaban_dispatcher.adapters.base import ExitInfo, Leftover, RunContext, StartFailed
 from kaban_dispatcher.adapters.claude import (
     append_worktree_summary,
@@ -61,26 +62,80 @@ def _unwrap_result_object(obj: Any) -> dict[str, Any] | None:
     return None
 
 
-def _parse_result_line(line: bytes) -> dict[str, Any] | None:
-    stripped = line.strip()
-    if not stripped.startswith(b"{"):
-        return None
-    try:
-        obj = json.loads(stripped)
-    except ValueError:
-        return None
-    return _unwrap_result_object(obj)
+def _record_step_update(obj: dict[str, Any], activity: ActivityTracker) -> None:
+    """Extract step metadata from an `agy` `step_update` event into `activity`."""
+    nested = obj.get("step_update")
+    if isinstance(nested, dict):
+        raw_index = nested.get("step_index")
+        step_index = raw_index if type(raw_index) is int else None
+        tool_name = nested.get("tool_name")
+        step_type = nested.get("step_type")
+        state = nested.get("state")
+        label = ""
+        if isinstance(tool_name, str) and tool_name.strip():
+            label = tool_name.strip()
+        elif isinstance(step_type, str) and step_type.strip():
+            label = step_type.strip()
+        if step_index is not None and label:
+            summary: str | None = f"Step {step_index} · {label}"
+        elif step_index is not None:
+            summary = f"Step {step_index}"
+        elif label:
+            summary = label
+        elif isinstance(state, str) and state.strip():
+            summary = state.strip()
+        else:
+            summary = None
+        activity.record_step(step_index, summary)
+        return
+
+    raw_index = (
+        obj.get("step_index") if type(obj.get("step_index")) is int else obj.get("step")
+    )
+    step_index = raw_index if type(raw_index) is int else None
+    raw_label = (
+        obj.get("tool_name")
+        or obj.get("step_type")
+        or obj.get("detail")
+        or obj.get("status")
+    )
+    label = (
+        raw_label.strip() if isinstance(raw_label, str) and raw_label.strip() else ""
+    )
+    if step_index is not None and label:
+        summary = f"Step {step_index} · {label}"
+    elif step_index is not None:
+        summary = f"Step {step_index}"
+    elif label:
+        summary = label
+    else:
+        summary = None
+    activity.record_step(step_index, summary)
 
 
 class _ResultCapture:
-    """Thread-safe holder for the latest streaming result event from `agy` stdout."""
+    """Thread-safe holder for streaming result & step events from `agy` stdout."""
 
-    def __init__(self) -> None:
+    def __init__(self, activity: ActivityTracker | None = None) -> None:
         self._lock = threading.Lock()
         self._latest: dict[str, Any] | None = None
+        self._activity = activity
 
     def feed(self, line: bytes) -> None:
-        parsed = _parse_result_line(line)
+        stripped = line.strip()
+        if not stripped.startswith(b"{"):
+            return
+        try:
+            obj = json.loads(stripped)
+        except ValueError:
+            return
+        if not isinstance(obj, dict):
+            return
+        if obj.get("event") == "step_update":
+            if self._activity is not None:
+                _record_step_update(obj, self._activity)
+            return
+        parsed = _unwrap_result_object(obj)
         if parsed is not None:
             with self._lock:
                 self._latest = parsed
@@ -230,6 +285,9 @@ class AntigravityHandle:
         worktree: WorktreeInfo | None,
         cleanup_policy: str,
         capture: _ResultCapture | None = None,
+        *,
+        activity: ActivityTracker | None = None,
+        output_log: Path | None = None,
     ) -> None:
         self._process = process
         self._kill_wait = kill_wait
@@ -239,6 +297,11 @@ class AntigravityHandle:
         self._cleanup_policy = cleanup_policy
         self._capture = capture
         self.pid = process.pid
+        self.activity = activity
+        self.output_log = output_log
+        self.worktree_path: Path | None = (
+            worktree.worktree if worktree is not None else None
+        )
 
     async def wait(self) -> ExitInfo:
         info = await self._process.wait()
@@ -392,14 +455,16 @@ class AntigravityAdapter:
                 run=ctx.run,
             )
 
-        capture = _ResultCapture()
+        activity = ActivityTracker()
+        output_log = ctx.run_dir / "output.log"
+        capture = _ResultCapture(activity=activity)
 
         try:
             process = await Process.start(
                 argv,
                 workdir,
                 env,
-                ctx.run_dir / "output.log",
+                output_log,
                 ctx.profile.output_limit,
                 truncated,
                 on_started=record,
@@ -407,6 +472,7 @@ class AntigravityAdapter:
                 stdout_file=result_path,
                 stdout_limit=stdout_cap,
                 on_stdout_line=capture.feed,
+                on_activity=activity.record_bytes,
             )
         except OSError as error:
             if worktree is not None:
@@ -437,6 +503,8 @@ class AntigravityAdapter:
             worktree=worktree,
             cleanup_policy=ctx.profile.cleanup_worktree,
             capture=capture,
+            activity=activity,
+            output_log=output_log,
         )
 
     def record_run(self, record: Path) -> tuple[str, str, str] | None:

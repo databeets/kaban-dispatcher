@@ -3,14 +3,25 @@
 import asyncio
 import contextlib
 import os
+import re
 import stat
 import time
 from collections.abc import Coroutine
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+from kaban_dispatcher.activity import latest_activity_mtime
 from kaban_dispatcher.adapters.base import InvalidRecord
 from kaban_dispatcher.errors import ReadRefused, Refused, TokenRefused, Transient
+from kaban_dispatcher.eta import (
+    EtaEstimate,
+    EtaHistory,
+    estimate_board_cards,
+    estimate_running,
+    fmt_dur,
+    parse_utc,
+)
 from kaban_dispatcher.held_run import LOST, RESTARTED, Cause, HeldRun, report_failed
 from kaban_dispatcher.log import DEFAULT_DEDUP_LIMIT, BoundedSet
 from kaban_dispatcher.model import (
@@ -46,6 +57,25 @@ from kaban_dispatcher.stream import StreamSupervisor
 
 MAX_SKILL_BYTES = 1_048_576
 _MAX_CONCURRENT_CLAIMS = 16
+_MAX_CONCURRENT_ETA_PUSHES = 8
+_RUNNING_ETA_SHIFT_S = 30.0
+_QUEUED_ETA_SHIFT_S = 60.0
+
+_ELAPSED_PAREN = re.compile(r"\s*\([^()]*elapsed\)$")
+_ELAPSED_DOT = re.compile(r"\s*·\s*[^·]*elapsed$")
+_STUCK_DURATION = re.compile(r"^No activity for [^·]+")
+_QUEUED_WAIT = re.compile(r"^(Queued #\d+\s*·\s*starts in) ~.*$")
+
+
+def _eta_note_stem(note: str | None) -> str | None:
+    """Normalize ticking durations out of an ETA note to throttle noisy pushes."""
+    if note is None:
+        return None
+    stem = _ELAPSED_PAREN.sub("", note)
+    stem = _ELAPSED_DOT.sub("", stem)
+    stem = _STUCK_DURATION.sub("No activity", stem)
+    stem = _QUEUED_WAIT.sub(r"\1", stem)
+    return stem.strip()
 
 
 def read_skill(skills_dir: Path, name: str | None) -> bytes | None:
@@ -99,6 +129,14 @@ class Dispatcher:
         self._seq = 0
         self._held_seq: dict[RunKey, int] = {}
         self._claim_sem = asyncio.Semaphore(_MAX_CONCURRENT_CLAIMS)
+        self._eta_history_store: EtaHistory | None = None
+        self._board_cards: dict[str, list[Card]] = {}
+        self._board_cards_seq: dict[str, int] = {}
+        self._pushed_eta: dict[CardKey, tuple[float, str | None, str | None]] = {}
+        self._stalled: set[RunKey] = set()
+        self._monitor_wake = asyncio.Event()
+        self._monitor: asyncio.Task[None] | None = None
+        self._eta_sem = asyncio.Semaphore(_MAX_CONCURRENT_ETA_PUSHES)
 
     # -- running -------------------------------------------------------------
 
@@ -117,9 +155,16 @@ class Dispatcher:
         )
         stream_task = self._guarded(supervisor.run())
         sweeper = self._guarded(self._sweeper())
+        self._monitor = self._guarded(self._monitor_loop())
         await self.s.stop.event.wait()
         supervisor.close()
-        for task in (stream_task, sweeper, self._interval, *self.event_tasks):
+        for task in (
+            stream_task,
+            sweeper,
+            self._monitor,
+            self._interval,
+            *self.event_tasks,
+        ):
             if task is not None:
                 task.cancel()
         await self._finish()
@@ -188,6 +233,8 @@ class Dispatcher:
             if held.handle is not None and held.handle.alive():
                 await held.handle.kill()
         leftover = self.held_tasks | self.work_tasks
+        if self._monitor is not None and not self._monitor.done():
+            leftover = leftover | {self._monitor}
         for task in leftover:
             task.cancel()
         if leftover:
@@ -246,6 +293,8 @@ class Dispatcher:
                 held.mark_ended()
             lane = event.get("lane")
             if isinstance(lane, str):
+                self._forget_cached_card(board, card)
+                self._pushed_eta.pop((board, card), None)
                 self._spawn_event(self._card_moved(board, card, lane))
         elif kind == "card.updated" and isinstance(card, str):
             fields = event.get("fields")
@@ -267,24 +316,48 @@ class Dispatcher:
             self.request_sweep("done-lane", {board})
         if served_lane(workflow, lane, self.s.settings.profiles) is not None:
             await self._check_card(board, card)
+        else:
+            self._monitor_wake.set()
 
     async def _check_card(self, board: str, card: str) -> None:
         """Apply the candidate rules to one card, after an event about it."""
         if self.s.stop.stopping or board in self.dropped:
             return
+        self._seq += 1
+        snapshot_seq = self._seq
         try:
             cards = await self.s.api.cards(board)
         except (Transient, Refused) as error:
             if not (isinstance(error, Refused) and error.status == 404):
                 self.s.request_failed(error, None, board=board, card=card)
             return
+        self._cache_board_cards(board, cards, snapshot_seq)
         workflow = await self._served_workflow(board)
         if workflow is None:
             return
         await self._act(board, workflow, cards, only=card)
+        self._monitor_wake.set()
+
+    def _cache_board_cards(self, board: str, cards: list[Card], seq: int) -> None:
+        if board in self.dropped:
+            return
+        if seq >= self._board_cards_seq.get(board, 0):
+            self._board_cards_seq[board] = seq
+            self._board_cards[board] = list(cards)
+
+    def _forget_cached_card(self, board: str, card_id: str) -> None:
+        cached = self._board_cards.get(board)
+        if cached is not None:
+            self._board_cards[board] = [c for c in cached if c.id != card_id]
 
     def drop_board(self, board: str) -> None:
         self.workflows.pop(board, None)
+        self._board_cards.pop(board, None)
+        self._board_cards_seq.pop(board, None)
+        for key in [k for k in self._pushed_eta if k[0] == board]:
+            del self._pushed_eta[key]
+        for rkey in [rk for rk in self._stalled if rk[0] == board]:
+            self._stalled.discard(rkey)
         self.dropped.add(board)
         self.missing.discard(board)
         if self._sweep_pending is not None:
@@ -353,7 +426,9 @@ class Dispatcher:
             if self.s.stop.stopping:
                 break
             claim_tasks.extend(await self._sweep_board(board, lost))
-        return await self._await_claims(claim_tasks)
+        claimed = await self._await_claims(claim_tasks)
+        self._monitor_wake.set()
+        return claimed
 
     def _note_missing(self, listed: set[str]) -> None:
         for board in listed:
@@ -401,6 +476,7 @@ class Dispatcher:
         self._clear_lost(board, cards, lost)
         if not self.s.settings.serves_board(board) or board in self.dropped:
             return []
+        self._cache_board_cards(board, cards, snapshot_seq)
         try:
             workflow = await self._served_workflow(board, failing=True)
         except Transient:
@@ -824,6 +900,7 @@ class Dispatcher:
             self.held_tasks.add(task)
             task.add_done_callback(self.held_tasks.discard)
             handed_off = True
+            self._monitor_wake.set()
             return True
         finally:
             self.claiming.discard(key)
@@ -947,8 +1024,266 @@ class Dispatcher:
             del self.held[key]
         self._held_seq.pop((held.board, held.card, held.run_id), None)
         self.reserved.pop(key, None)
+        self._stalled.discard((held.board, held.card, held.run_id))
+        self._pushed_eta.pop(key, None)
+        self._forget_cached_card(held.board, held.card)
+        if (
+            held.final_state in ("done", "needs-input")
+            and held.duration_seconds is not None
+            and held.duration_seconds > 0
+        ):
+            self._eta_history.record(
+                held.lane, held.profile.name, held.duration_seconds
+            )
         self.caught_up.add((held.board, held.card, held.run_id))
         # Never reported again in this life, the lost-run rule included: its report
         # was made, or refused (403, 404) and is not sent again.
         self.lost_reported.add((held.board, held.card, held.run_id))
+        self._monitor_wake.set()
         self.request_sweep("slot-free")
+
+    # -- monitoring & ETA ----------------------------------------------------
+
+    @property
+    def _eta_history(self) -> EtaHistory:
+        if self._eta_history_store is None:
+            self._eta_history_store = EtaHistory(
+                self.s.settings.state_dir / "eta-history.json"
+            )
+        return self._eta_history_store
+
+    async def _monitor_loop(self) -> None:
+        """Periodically evaluate running/queued ETAs and detect stalled runs."""
+        interval = self.s.settings.timing.monitor_interval
+        while not self.s.stop.stopping:
+            with contextlib.suppress(TimeoutError):
+                await asyncio.wait_for(self._monitor_wake.wait(), timeout=interval)
+            self._monitor_wake.clear()
+            if self.s.stop.stopping:
+                break
+            await self._monitor_tick()
+
+    async def _inspect_held(
+        self, held: HeldRun, now_mono: float, now_wall: float
+    ) -> tuple[float, float, str | None]:
+        """Return `(elapsed_s, idle_s, step_summary)` including file mtime activity."""
+        tracker = held.activity
+        if tracker is not None:
+            snap = tracker.snapshot(now_mono)
+            elapsed_s = snap.elapsed_s
+            idle_s = snap.idle_s
+            step_summary = snap.last_step_summary
+        else:
+            elapsed_s = max(0.0, now_mono - held.started_mono)
+            idle_s = elapsed_s
+            step_summary = None
+
+        output_log = held.output_log
+        worktree_path = held.worktree_path
+        if output_log is not None or worktree_path is not None:
+            latest_mtime = await asyncio.to_thread(
+                latest_activity_mtime,
+                output_log,
+                worktree_path,
+                after_wall=held.started_wall + 0.05,
+            )
+            if latest_mtime is not None:
+                mtime_idle = max(0.0, now_wall - latest_mtime)
+                idle_s = min(idle_s, mtime_idle)
+
+        return elapsed_s, idle_s, step_summary
+
+    async def _refresh_board_cards(self, board: str) -> list[Card] | None:
+        if self.s.stop.stopping or board in self.dropped:
+            return None
+        self._seq += 1
+        snapshot_seq = self._seq
+        try:
+            cards = await self.s.api.cards(board)
+        except Transient, Refused, TokenRefused:
+            return None
+        self._cache_board_cards(board, cards, snapshot_seq)
+        return cards
+
+    def _should_push_eta(self, key: CardKey, est: EtaEstimate) -> bool:
+        prev = self._pushed_eta.get(key)
+        if prev is None:
+            return True
+        prev_ts, prev_status, prev_note = prev
+        if est.eta_status != prev_status:
+            return True
+        if _eta_note_stem(est.eta_note) != _eta_note_stem(prev_note):
+            return True
+        new_dt = parse_utc(est.eta) if est.eta is not None else None
+        new_ts = new_dt.timestamp() if new_dt is not None else 0.0
+        threshold = (
+            _QUEUED_ETA_SHIFT_S if est.eta_status == "queued" else _RUNNING_ETA_SHIFT_S
+        )
+        return abs(new_ts - prev_ts) >= threshold
+
+    async def _push_eta(self, board: str, card: str, est: EtaEstimate) -> None:
+        if self.s.stop.stopping or board in self.dropped:
+            return
+        async with self._eta_sem:
+            if self.s.stop.stopping or board in self.dropped:
+                return
+            try:
+                await self.s.api.set_card_eta(
+                    board,
+                    card,
+                    self.s.settings.actor,
+                    eta=est.eta,
+                    eta_status=est.eta_status,
+                    eta_note=est.eta_note,
+                )
+            except TokenRefused:
+                return
+            except (Transient, Refused) as error:
+                if isinstance(error, Refused) and error.status == 404:
+                    return
+                once_key = ("eta.failed", board, card, error.status)
+                if isinstance(error, Transient) or self.s.log.once(once_key):
+                    self.s.request_failed(error, None, board=board, card=card)
+                return
+            except Exception as error:
+                self.s.log.emit(
+                    "run.internal-error",
+                    f"unexpected error pushing ETA: {type(error).__name__}: {error}",
+                    board=board,
+                    card=card,
+                    error_type=type(error).__name__,
+                    error=str(error),
+                )
+                return
+            dt = parse_utc(est.eta) if est.eta is not None else None
+            eta_ts = dt.timestamp() if dt is not None else 0.0
+            self._pushed_eta[(board, card)] = (eta_ts, est.eta_status, est.eta_note)
+
+    async def _monitor_tick(
+        self,
+        *,
+        now_mono: float | None = None,
+        now_utc: datetime | None = None,
+        now_wall: float | None = None,
+    ) -> None:
+        if self.s.stop.stopping:
+            return
+        mono = time.monotonic() if now_mono is None else now_mono
+        utc = datetime.now(UTC) if now_utc is None else now_utc
+        wall = time.time() if now_wall is None else now_wall
+        stall_threshold = self.s.settings.timing.stall_threshold
+        profiles = self.s.settings.profiles
+
+        # 1. Inspect every held run and detect stall/recovery transitions.
+        held_snapshot = list(self.held.values())
+        running_by_board: dict[str, dict[str, EtaEstimate]] = {}
+        running_slots_by_board: dict[str, dict[str, tuple[str, float]]] = {}
+        all_running_slots: list[tuple[str, str, float]] = []
+
+        for held in held_snapshot:
+            if held.board in self.dropped or (held.board, held.card) not in self.held:
+                continue
+            elapsed_s, idle_s, step_summary = await self._inspect_held(held, mono, wall)
+            if held.board in self.dropped or (held.board, held.card) not in self.held:
+                continue
+            expected_s = self._eta_history.expected_seconds(
+                held.lane, held.profile.name, held.profile.default_eta_seconds
+            )
+            est = estimate_running(
+                utc,
+                elapsed_s,
+                idle_s,
+                expected_s,
+                stall_threshold,
+                step_summary,
+            )
+            run_key: RunKey = (held.board, held.card, held.run_id)
+            if est.eta_status == "stuck" and run_key not in self._stalled:
+                self._stalled.add(run_key)
+                self.s.log.emit(
+                    "run.stalled",
+                    f"no activity for {fmt_dur(idle_s)}",
+                    board=held.board,
+                    card=held.card,
+                    run=held.run_id,
+                    idle_seconds=round(idle_s, 1),
+                    elapsed_seconds=round(elapsed_s, 1),
+                    last_step=step_summary,
+                )
+            elif est.eta_status != "stuck" and run_key in self._stalled:
+                self._stalled.discard(run_key)
+                self.s.log.emit(
+                    "run.recovered",
+                    "run activity resumed",
+                    board=held.board,
+                    card=held.card,
+                    run=held.run_id,
+                    elapsed_seconds=round(elapsed_s, 1),
+                    last_step=step_summary,
+                )
+            running_by_board.setdefault(held.board, {})[held.card] = est
+            running_slots_by_board.setdefault(held.board, {})[held.card] = (
+                held.profile.name,
+                est.remaining_seconds,
+            )
+            all_running_slots.append(
+                (held.board, held.profile.name, est.remaining_seconds)
+            )
+
+        # 2. Compute queue-aware ETAs for every watched board.
+        to_push: list[tuple[str, str, EtaEstimate]] = []
+        watched_boards = sorted(
+            (set(self._board_cards) | set(running_by_board)) - self.dropped
+        )
+        for board in watched_boards:
+            if not self.s.settings.serves_board(board):
+                continue
+            workflow = self.workflows.get(board)
+            board_estimates: dict[str, EtaEstimate] = dict(
+                running_by_board.get(board, {})
+            )
+            if workflow is not None and self.s.settings.actor in workflow.dispatchers:
+                cards = self._board_cards.get(board)
+                if cards is None:
+                    cards = await self._refresh_board_cards(board)
+                if cards is not None:
+                    cards_by_id = {card.id: card for card in cards}
+                    other_running = [
+                        (prof, rem)
+                        for other_board, prof, rem in all_running_slots
+                        if other_board != board
+                    ]
+                    queued_estimates = estimate_board_cards(
+                        utc,
+                        workflow,
+                        cards,
+                        running_slots_by_board.get(board, {}),
+                        self.s.settings.max_runs,
+                        profiles,
+                        self._eta_history,
+                        other_running=other_running,
+                    )
+                    for cid, est in queued_estimates.items():
+                        if cid in board_estimates:
+                            continue
+                        if (board, cid) in self.claiming:
+                            continue
+                        card_obj = cards_by_id.get(cid)
+                        if (
+                            card_obj is not None
+                            and (board, cid, card_obj.lane_revision) in self.attempted
+                        ):
+                            continue
+                        board_estimates[cid] = est
+            for card_id, est in board_estimates.items():
+                if self._should_push_eta((board, card_id), est):
+                    to_push.append((board, card_id, est))
+
+        # 3. Push throttled ETA updates with bounded concurrency.
+        if to_push:
+            await asyncio.gather(
+                *(
+                    self._push_eta(board, card_id, est)
+                    for board, card_id, est in to_push
+                )
+            )

@@ -8,6 +8,7 @@ from collections.abc import Mapping
 from decimal import Decimal
 from pathlib import Path
 
+from kaban_dispatcher.activity import ActivityTracker
 from kaban_dispatcher.adapters.base import ExitInfo, Leftover, RunContext, StartFailed
 from kaban_dispatcher.config import (
     PLACEHOLDERS,
@@ -103,10 +104,21 @@ def program_path(
 
 
 class CommandHandle:
-    def __init__(self, process: Process, kill_wait: float) -> None:
+    def __init__(
+        self,
+        process: Process,
+        kill_wait: float,
+        *,
+        activity: ActivityTracker | None = None,
+        output_log: Path | None = None,
+        worktree_path: Path | None = None,
+    ) -> None:
         self._process = process
         self._kill_wait = kill_wait
         self.pid = process.pid
+        self.activity = activity
+        self.output_log = output_log
+        self.worktree_path = worktree_path
 
     async def wait(self) -> ExitInfo:
         info = await self._process.wait()
@@ -191,16 +203,19 @@ class CommandAdapter:
                 run=ctx.run,
             )
 
+        activity = ActivityTracker()
+        output_log = ctx.run_dir / "output.log"
         try:
             process = await Process.start(
                 argv,
                 workdir,
                 env,
-                ctx.run_dir / "output.log",
+                output_log,
                 ctx.profile.output_limit,
                 truncated,
                 on_started=record,
                 on_cancelled=cancelled,
+                on_activity=activity.record_bytes,
             )
         except OSError as error:
             reason = error.strerror or str(error) or type(error).__name__
@@ -216,7 +231,9 @@ class CommandAdapter:
             workdir=str(workdir),
             run_dir=str(ctx.run_dir),
         )
-        return CommandHandle(process, kill_wait=1.0)
+        return CommandHandle(
+            process, kill_wait=1.0, activity=activity, output_log=output_log
+        )
 
     def record_run(self, record: Path) -> tuple[str, str, str] | None:
         found = read_record(record)

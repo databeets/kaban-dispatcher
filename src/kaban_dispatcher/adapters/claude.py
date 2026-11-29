@@ -12,6 +12,7 @@ from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
+from kaban_dispatcher.activity import ActivityTracker
 from kaban_dispatcher.adapters.base import ExitInfo, Leftover, RunContext, StartFailed
 from kaban_dispatcher.adapters.command import (
     command_env,
@@ -291,6 +292,9 @@ class ClaudeHandle:
         worktrees: WorktreeManager,
         worktree: WorktreeInfo | None,
         cleanup_policy: str,
+        *,
+        activity: ActivityTracker | None = None,
+        output_log: Path | None = None,
     ) -> None:
         self._process = process
         self._kill_wait = kill_wait
@@ -299,6 +303,11 @@ class ClaudeHandle:
         self._worktree = worktree
         self._cleanup_policy = cleanup_policy
         self.pid = process.pid
+        self.activity = activity
+        self.output_log = output_log
+        self.worktree_path: Path | None = (
+            worktree.worktree if worktree is not None else None
+        )
 
     async def wait(self) -> ExitInfo:
         info = await self._process.wait()
@@ -448,18 +457,21 @@ class ClaudeAdapter:
                 run=ctx.run,
             )
 
+        activity = ActivityTracker()
+        output_log = ctx.run_dir / "output.log"
         try:
             process = await Process.start(
                 argv,
                 workdir,
                 env,
-                ctx.run_dir / "output.log",
+                output_log,
                 ctx.profile.output_limit,
                 truncated,
                 on_started=record,
                 on_cancelled=cancelled,
                 stdout_file=result_path,
                 stdout_limit=stdout_cap,
+                on_activity=activity.record_bytes,
             )
         except OSError as error:
             if worktree is not None:
@@ -489,6 +501,8 @@ class ClaudeAdapter:
             worktrees=self._worktrees,
             worktree=worktree,
             cleanup_policy=ctx.profile.cleanup_worktree,
+            activity=activity,
+            output_log=output_log,
         )
 
     def record_run(self, record: Path) -> tuple[str, str, str] | None:

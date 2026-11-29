@@ -157,3 +157,34 @@ def test_no_redirect_followed(kaban: FakeKaban) -> None:
     with pytest.raises(Transient):
         run(KabanApi(kaban.url, None, 2).boards())
     assert len(kaban.requests) == 1
+
+
+def test_set_card_eta_with_auth_and_no_revision_bump(
+    identity: FakeKaban, token: str
+) -> None:
+    card = identity.card_in("build", "work")
+    before_rev = identity.card_state("build", card)[1]["revision"]
+    api = KabanApi(identity.url, token, 2)
+    ans = run(
+        api.set_card_eta(
+            "build",
+            card,
+            "dispatcher",
+            eta="2026-11-29T15:00:00Z",
+            eta_status="on-track",
+            eta_note="Step 3 · edit_file (2m elapsed)",
+        )
+    )
+    assert ans["eta"] == "2026-11-29T15:00:00Z"
+    assert ans["eta_status"] == "on-track"
+    assert ans["eta_note"] == "Step 3 · edit_file (2m elapsed)"
+    assert ans["revision"] == before_rev
+    put_req = identity.seen("PUT", f"/api/v1/boards/build/cards/{card}/eta")
+    assert len(put_req) == 1
+    assert put_req[0].headers.get("authorization") == f"Bearer {token}"
+    assert put_req[0].body == {
+        "actor": "dispatcher",
+        "eta": "2026-11-29T15:00:00Z",
+        "eta_status": "on-track",
+        "eta_note": "Step 3 · edit_file (2m elapsed)",
+    }

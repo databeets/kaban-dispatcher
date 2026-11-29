@@ -8,6 +8,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from kaban_dispatcher.activity import ActivityTracker
 from kaban_dispatcher.adapters.base import (
     CleanupHandle,
     ExitInfo,
@@ -222,10 +223,35 @@ class HeldRun:
         self.settled = False
         self.handle: Handle | None = None
         self.last_state: str | None = None
+        self.started_mono: float = time.monotonic()
+        self.started_wall: float = time.time()
+        self.run_dir: Path | None = None
+        self.duration_seconds: float | None = None
         self._confirmed_ended = False
         self._final_state: str | None = None
         self._cleaned_up = False
         self._on_done = on_done
+
+    @property
+    def final_state(self) -> str | None:
+        return self._final_state
+
+    @property
+    def activity(self) -> ActivityTracker | None:
+        tracker = getattr(self.handle, "activity", None)
+        return tracker if isinstance(tracker, ActivityTracker) else None
+
+    @property
+    def output_log(self) -> Path | None:
+        path = getattr(self.handle, "output_log", None)
+        if isinstance(path, Path):
+            return path
+        return self.run_dir / "output.log" if self.run_dir is not None else None
+
+    @property
+    def worktree_path(self) -> Path | None:
+        path = getattr(self.handle, "worktree_path", None)
+        return path if isinstance(path, Path) else None
 
     def mark_ended(self, state: str | None = None, *, confirmed: bool = False) -> None:
         """The run has ended (reported, cleared, or the card moved away)."""
@@ -280,9 +306,11 @@ class HeldRun:
             )
             await self._give_up(INTERNAL, read_first=True)
         finally:
-            await self._cleanup_handle(self._final_state)
-            self._forget_record()
-            self._on_done(self)
+            try:
+                await self._cleanup_handle(self._final_state)
+            finally:
+                self._forget_record()
+                self._on_done(self)
 
     def record_path(self) -> Path:
         state_dir = self.services.settings.state_dir
@@ -361,6 +389,7 @@ class HeldRun:
             self.run_id,
             self.run.claimed,
         )
+        self.run_dir = run_dir
         if card_json is not None and not services.stop.stopping:
             try:
                 create_run_dir(
@@ -464,6 +493,11 @@ class HeldRun:
             )
             return _from_cause(cause_start_failed(error.reason))
         self.handle = handle
+        tracker = self.activity
+        self.started_mono = (
+            tracker.started_mono if tracker is not None else time.monotonic()
+        )
+        self.started_wall = time.time()
         running = asyncio.create_task(self._mark_running())
         try:
             why, info = await self._watch(handle)
@@ -472,6 +506,7 @@ class HeldRun:
                 running.cancel()
             await asyncio.gather(running, return_exceptions=True)
             raise
+        self.duration_seconds = info.seconds
         if not running.done():
             await first_of(running, timeout=services.settings.timing.request_timeout)
             if not running.done():

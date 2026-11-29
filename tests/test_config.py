@@ -26,6 +26,8 @@ TIMING = {
     "kill_grace": (10, 0.1, 600),
     "exit_grace": (30, 0, 3_600),
     "stop_timeout": (30, 1, 3_600),
+    "monitor_interval": (30.0, 1.0, 3_600.0),
+    "stall_threshold": (300.0, 10.0, 86_400.0),
 }
 
 
@@ -193,6 +195,18 @@ def test_decimal_timings(tmp_path: Path) -> None:
 def test_unknown_key_in_a_profile(tmp_path: Path) -> None:
     error = refused(tmp_path, profile_with(comand=["S"]))
     assert error.key == "profiles.stand-in.comand"
+
+
+@pytest.mark.parametrize("value", [10.0, 360, 604_800.0])
+def test_default_eta_seconds_valid(tmp_path: Path, value: float) -> None:
+    settings, _ = load_config(write(tmp_path, profile_with(default_eta_seconds=value)))
+    assert settings.profiles["stand-in"].default_eta_seconds == float(value)
+
+
+@pytest.mark.parametrize("value", [9.9, 604_801, 0, -5, True, "60"])
+def test_default_eta_seconds_invalid(tmp_path: Path, value: Any) -> None:
+    error = refused(tmp_path, profile_with(default_eta_seconds=value))
+    assert error.key == "profiles.stand-in.default_eta_seconds"
 
 
 # -- profiles -----------------------------------------------------------------
@@ -480,6 +494,8 @@ def test_settings_json_for_c(tmp_path: Path) -> None:
             "kill_grace": 1,
             "exit_grace": 1,
             "stop_timeout": 10,
+            "monitor_interval": 30.0,
+            "stall_threshold": 300.0,
         },
         "profiles": {
             "stand-in": {
@@ -490,6 +506,7 @@ def test_settings_json_for_c(tmp_path: Path) -> None:
                 "timeout": 20,
                 "max_parallel": 1,
                 "output_limit": 1_048_576,
+                "default_eta_seconds": None,
                 "env": {},
                 "inherit_env": [],
             }
@@ -586,3 +603,32 @@ def test_program_path_from_the_configuration_folder(tmp_path: Path) -> None:
     assert len(lookup_errors(tmp_path, profile_with(command=["tools/harness"]))) == 1
     program.chmod(0o755)
     assert lookup_errors(tmp_path, profile_with(command=["tools/harness"])) == []
+
+
+def test_opencode_profile_keys_and_cross_adapter_guard(tmp_path: Path) -> None:
+    data = {
+        "actor": "dispatcher",
+        "profiles": {
+            "oc": {
+                "adapter": "opencode",
+                "reporter": "agent:oc",
+                "agent": "build",
+                "skip_permissions": True,
+                "server_url": "http://127.0.0.1:4096",
+            }
+        },
+    }
+    settings, _ = load_config(write(tmp_path, data))
+    p = settings.profiles["oc"]
+    assert p.command == ("opencode",)
+    assert p.agent == "build"
+    assert p.skip_permissions is True
+    assert p.server_url == "http://127.0.0.1:4096"
+
+    assert refused(tmp_path, profile_with(agent="build")).key == (
+        "profiles.stand-in.agent"
+    )
+    assert (
+        refused(tmp_path, profile_with(server_url="http://127.0.0.1:4096")).key
+        == "profiles.stand-in.server_url"
+    )

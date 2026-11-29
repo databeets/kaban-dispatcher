@@ -282,6 +282,7 @@ def copy_output(
     output: Path,
     limit: int,
     on_truncated: Callable[[], None],
+    on_activity: Callable[[int], None] | None = None,
 ) -> None:
     """Copy the pipe to the output file up to `limit` bytes; drop the rest."""
     kept = 0
@@ -295,6 +296,9 @@ def copy_output(
                 break
             if not chunk:
                 break
+            if on_activity is not None:
+                with contextlib.suppress(Exception):
+                    on_activity(len(chunk))
             if truncated:
                 continue
             room = limit - kept
@@ -346,7 +350,11 @@ class _OutputSink:
                     self._on_truncated()
 
 
-def _copy_to_sink(read_fd: int, sink: _OutputSink) -> None:
+def _copy_to_sink(
+    read_fd: int,
+    sink: _OutputSink,
+    on_activity: Callable[[int], None] | None = None,
+) -> None:
     try:
         while True:
             try:
@@ -355,6 +363,9 @@ def _copy_to_sink(read_fd: int, sink: _OutputSink) -> None:
                 break
             if not chunk:
                 break
+            if on_activity is not None:
+                with contextlib.suppress(Exception):
+                    on_activity(len(chunk))
             sink.write(chunk)
     finally:
         os.close(read_fd)
@@ -404,6 +415,7 @@ def _copy_stdout_and_sink(
     sink: _OutputSink,
     on_stdout_line: Callable[[bytes], None] | None = None,
     max_line: int = _MAX_STDOUT_LINE,
+    on_activity: Callable[[int], None] | None = None,
 ) -> None:
     kept = 0
     buf = bytearray()
@@ -423,6 +435,9 @@ def _copy_stdout_and_sink(
                 break
             if not chunk:
                 break
+            if on_activity is not None:
+                with contextlib.suppress(Exception):
+                    on_activity(len(chunk))
             if fd is not None and kept < stdout_limit:
                 part = chunk[: stdout_limit - kept]
                 if part:
@@ -476,6 +491,7 @@ class Process:
         stdout_file: Path | None = None,
         stdout_limit: int | None = None,
         on_stdout_line: Callable[[bytes], None] | None = None,
+        on_activity: Callable[[int], None] | None = None,
     ) -> Process:
         """Start the command; raise `OSError` when it cannot start.
 
@@ -536,7 +552,9 @@ class Process:
 
                 def reader() -> None:
                     try:
-                        copy_output(read_fd, output, output_limit, on_truncated)
+                        copy_output(
+                            read_fd, output, output_limit, on_truncated, on_activity
+                        )
                     finally:
                         single_done.set()
 
@@ -553,14 +571,19 @@ class Process:
                 def out_reader() -> None:
                     try:
                         _copy_stdout_and_sink(
-                            out_read, stdout_file, cap, sink, on_stdout_line
+                            out_read,
+                            stdout_file,
+                            cap,
+                            sink,
+                            on_stdout_line,
+                            on_activity=on_activity,
                         )
                     finally:
                         out_done.set()
 
                 def err_reader() -> None:
                     try:
-                        _copy_to_sink(read_fd, sink)
+                        _copy_to_sink(read_fd, sink, on_activity=on_activity)
                     finally:
                         err_done.set()
 

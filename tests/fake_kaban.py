@@ -367,6 +367,9 @@ class FakeKaban:
                 "depends_on": list(depends_on or []),
                 "ai_budget_usd": ai_budget_usd,
                 "external_ref": None,
+                "eta": None,
+                "eta_status": None,
+                "eta_note": None,
                 "revision": 1,
                 "lane_revision": 1,
                 "previous_lane": None,
@@ -615,6 +618,33 @@ class FakeKaban:
             self.emit_run(run, actor)
             return dict(run)
 
+    def set_card_eta(
+        self,
+        key: str,
+        card: str,
+        actor: str = "dispatcher",
+        eta: str | None = None,
+        eta_status: str | None = None,
+        eta_note: str | None = None,
+    ) -> JSON:
+        with self.lock:
+            _board, state = self.card_state(key, card)
+            state["eta"] = eta
+            state["eta_status"] = eta_status
+            state["eta_note"] = eta_note
+            self.emit(
+                {
+                    "kind": "card.eta",
+                    "board": key,
+                    "card": card,
+                    "eta": eta,
+                    "eta_status": eta_status,
+                    "eta_note": eta_note,
+                    "actor": actor,
+                }
+            )
+            return self.card_json(state, body=False)
+
     def card_lane(self, key: str, card: str) -> str:
         with self.lock:
             lane: str = self.card_state(key, card)[1]["lane"]
@@ -707,6 +737,15 @@ class FakeKaban:
                     actor,
                     body.get("revision"),
                     body.get("lane_revision"),
+                )
+            case "PUT", ["boards", key, "cards", card, "eta"]:
+                return 200, self.set_card_eta(
+                    key,
+                    card,
+                    actor,
+                    body.get("eta"),
+                    body.get("eta_status"),
+                    body.get("eta_note"),
                 )
             case "POST", ["boards", key, "cards", card, "runs"]:
                 lane_revision = body.get("lane_revision")

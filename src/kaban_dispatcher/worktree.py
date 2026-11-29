@@ -176,7 +176,14 @@ class WorktreeManager:
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
             )
-            stdout, stderr = await proc.communicate()
+            try:
+                stdout, stderr = await proc.communicate()
+            except BaseException:
+                with contextlib.suppress(ProcessLookupError):
+                    proc.kill()
+                with contextlib.suppress(Exception):
+                    await proc.wait()
+                raise
         except OSError as error:
             reason = error.strerror or str(error) or type(error).__name__
             raise StartFailed(hide_tokens(f"git failed: {reason}")[:200]) from None
@@ -346,7 +353,7 @@ class WorktreeManager:
                     str(info.worktree),
                 )
                 if info.worktree.exists():
-                    shutil.rmtree(info.worktree, ignore_errors=True)
+                    await asyncio.to_thread(shutil.rmtree, info.worktree, True)
                     await self._run_git("-C", str(info.repo), "worktree", "prune")
                 if info.base_commit is not None:
                     rc_head, out_head, _ = await self._run_git(
@@ -376,7 +383,7 @@ class WorktreeManager:
                     str(info.worktree),
                 )
             if info.worktree.exists():
-                shutil.rmtree(info.worktree, ignore_errors=True)
+                await asyncio.to_thread(shutil.rmtree, info.worktree, True)
                 with contextlib.suppress(StartFailed):
                     await self._run_git("-C", str(info.repo), "worktree", "prune")
             with contextlib.suppress(StartFailed):

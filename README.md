@@ -98,6 +98,8 @@ start_timeout = 30              # 0..3600; reaching the server at start
 kill_grace = 10                 # 0.1..600, below stop_timeout; SIGTERM to SIGKILL
 exit_grace = 30                 # 0..3600; time to exit after the run has ended
 stop_timeout = 30               # 1..3600; the stop's deadline
+monitor_interval = 30           # 1..3600; periodic run monitor and ETA update interval
+stall_threshold = 300           # 10..86400; idle seconds before flagging a run stuck
 
 [profiles.planner]              # the name is what a lane's runner names
 command = ["harness", "--card", "{card}", "--skill", "{skill_file}"]  # required
@@ -107,6 +109,7 @@ workdir = "work"                # optional; default: the run folder
 timeout = 3600                  # 0.1..604800; the command's time limit
 max_parallel = 1                # 1..64; runs of this profile in progress at once
 output_limit = 1048576          # bytes, 1024..1073741824; the output file's cap
+default_eta_seconds = 360       # optional; 10..604800; cold-start expected run duration
 env = { HARNESS_MODE = "plan" } # optional; names must not start with KABAN_
 inherit_env = ["SSH_AUTH_SOCK"] # optional; names passed on from your environment, not KABAN_*
 ```
@@ -186,6 +189,8 @@ One JSON object per line on standard error, also appended to `log_file` when set
 | `run.ended` | info | `state`, `end_reason`, `ended_by` |
 | `run.reported` | info | `state`, `reason` (`adapter-result`, `no-outcome`, `signal`, `timeout`, `start-failed`, `stopped`, `restarted`, `lost`, `internal-error`, `read-refused`) |
 | `run.internal-error` | error | `error_type`, `error` |
+| `run.stalled` | warn | `idle_seconds`, `elapsed_seconds`, `last_step` |
+| `run.recovered` | info | `elapsed_seconds`, `last_step` |
 | `report.refused` | info for `run-ended`, else warn | `status`, `reason` |
 | `run.unreported` | error | |
 | `card.moved` | info | `outcome`, `from`, `to` |
@@ -243,7 +248,7 @@ A profile may set `adapter = "antigravity"` (default is `"command"`). In `"antig
 
 - `command` is optional and defaults to `["agy"]` (it may still be overridden with a custom wrapper or executable).
 - The dispatcher runs `agy` non-interactively with `-p` (combining operational/worktree instructions with the card/skill prompt), `--output-format stream-json`, and `--add-dir <run_dir>`, streaming live NDJSON events (`init`, `step_update`, `result`) to `<run_dir>/output.log` and `<run_dir>/antigravity-result.json` while capturing the final `result` event directly from the stdout stream so truncation never loses it.
-- Optional Antigravity profile keys (rejected on `adapter = "command"` profiles; `mode`, `sandbox`, and `skip_permissions` are also rejected on `adapter = "claude"`, while Claude-only keys `permission_mode`, `allowed_tools`, and `max_budget_usd` are rejected on `adapter = "antigravity"`):
+- Optional Antigravity profile keys (rejected on `adapter = "command"` profiles; `mode` and `sandbox` are Antigravity-only, `skip_permissions` is supported on `adapter = "antigravity"` and `adapter = "opencode"`, while Claude-only and OpenCode-only keys are rejected on `adapter = "antigravity"`):
   - `model`: passed to `--model`.
   - `effort`: `low`, `medium`, `high`, `xhigh`, or `max` (`--effort`).
   - `mode`: `accept-edits`, `auto`, or `plan` (`--mode`).
@@ -274,6 +279,45 @@ timeout = 3600
 max_parallel = 2
 
 [profiles.agy-coder.repos]
+"org/project" = "../repos/project"
+```
+
+## Headless OpenCode adapter
+
+A profile may set `adapter = "opencode"` (default is `"command"`). In `"opencode"` mode:
+
+- `command` is optional and defaults to `["opencode"]` (it may still be overridden with a custom wrapper or executable).
+- The dispatcher runs OpenCode v2 non-interactively with `run`, `--standalone` (or `--server <server_url>` when `server_url` is set), `--archived`, `--format json`, `--title <board>/<card> (<lane> <run>)`, and `-- <prompt>` (combining operational/worktree instructions with the card/skill prompt). It sets `PWD` in the child environment to the resolved working directory (such as the isolated git worktree) alongside `cwd`, streams live NDJSON events (`step_start`, `tool_use`, `text`, `step_finish`, `retry`, `background_wait`, `error`) to `<run_dir>/output.log` and `<run_dir>/opencode-result.jsonl`, and accumulates step activity, assistant text, and USD cost directly from stdout so log truncation never loses them.
+- Optional OpenCode profile keys (rejected on `adapter = "command"` profiles; `agent` and `server_url` are OpenCode-only, `skip_permissions` is supported on `adapter = "opencode"` and `adapter = "antigravity"`, while Claude-only and Antigravity-only keys are rejected on `adapter = "opencode"`):
+  - `model`: passed to `-m` (`provider/model` or `provider/model#variant`).
+  - `effort`: `low`, `medium`, `high`, `xhigh`, or `max`; when `model` is set and does not already include `#`, passed as `-m <model>#<effort>`.
+  - `agent`: optional built-in or custom OpenCode agent id (such as `"build"` or `"plan"`), passed to `--agent`.
+  - `skip_permissions`: boolean (default `false`); passes `--auto` when `true` to auto-approve permissions in headless mode.
+  - `server_url`: optional `http(s)://host[:port][/]` URL of a running OpenCode server; passes `--server <server_url>` instead of `--standalone`.
+  - `repos_dir`: base folder for safely resolving a card's `repo` (`owner/name` or `name`, rejecting path traversal).
+  - `repos`: optional `[profiles.<name>.repos]` map from a card's `repo` string to a local git repository path.
+  - `worktree`: boolean (default `true`); creates an isolated git worktree and writes `<run_dir>/worktree.json` using the same layout and branch rules as the Claude adapter.
+  - `base_branch`: base ref for new worktrees (default `"HEAD"`).
+  - `cleanup_worktree`: `"on-done"` (default), `"always"`, or `"never"`.
+- If the agent already reported a terminal outcome itself (such as `needs-input` with a `question`, or `done`), the dispatcher respects that report. Otherwise it reads the streamed NDJSON summary (falling back to `<run_dir>/opencode-result.jsonl`): exit status `0` with no `error` event and final `step_finish` reason not in `("error", "content-filter")` reports `done` with the sanitized assistant text and summed `step_finish` cost (`cost_usd`); any non-zero exit, `error` event, or failed `step_finish` reason reports `failed` with the sanitized error or text (preserving accumulated `cost_usd`), falling back to the standard exit cause when stdout holds no recognized OpenCode JSON events. When a worktree was used, a branch and `git diff --stat` summary footer is appended within the 4,000-character note cap.
+
+```toml
+[profiles.opencode-coder]
+adapter = "opencode"
+reporter = "agent:opencode-coder"
+reporter_token_file = "opencode-coder.token"
+model = "anthropic/claude-sonnet-4-6"
+effort = "high"
+agent = "build"
+skip_permissions = true
+repos_dir = "../repos"
+worktree = true
+base_branch = "HEAD"
+cleanup_worktree = "on-done"
+timeout = 3600
+max_parallel = 2
+
+[profiles.opencode-coder.repos]
 "org/project" = "../repos/project"
 ```
 

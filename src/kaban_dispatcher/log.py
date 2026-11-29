@@ -98,6 +98,8 @@ EVENTS: dict[str, tuple[str, tuple[str, ...]]] = {
     "command.record-dropped": ("warn", ("reason",)),
     "command.start-cancelled": ("warn", ()),
     "run.internal-error": ("error", ("error_type", "error")),
+    "run.stalled": ("warn", ("idle_seconds", "elapsed_seconds", "last_step")),
+    "run.recovered": ("info", ("elapsed_seconds", "last_step")),
 }
 
 

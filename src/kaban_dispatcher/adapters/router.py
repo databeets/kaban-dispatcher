@@ -7,6 +7,7 @@ from kaban_dispatcher.adapters.antigravity import AntigravityAdapter
 from kaban_dispatcher.adapters.base import Adapter, Handle, Leftover, RunContext
 from kaban_dispatcher.adapters.claude import ClaudeAdapter
 from kaban_dispatcher.adapters.command import CommandAdapter
+from kaban_dispatcher.adapters.opencode import OpenCodeAdapter
 from kaban_dispatcher.config import ConfigError, Profile
 from kaban_dispatcher.log import Log
 from kaban_dispatcher.worktree import WorktreeManager
@@ -27,10 +28,12 @@ class AdapterRouter:
         self._antigravity = AntigravityAdapter(
             log, config_dir, base_env, worktrees=worktrees
         )
+        self._opencode = OpenCodeAdapter(log, config_dir, base_env, worktrees=worktrees)
         self._adapters: dict[str, Adapter] = {
             "command": self._command,
             "claude": self._claude,
             "antigravity": self._antigravity,
+            "opencode": self._opencode,
         }
 
     def _for(self, profile: Profile) -> Adapter:

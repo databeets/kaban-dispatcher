@@ -21,13 +21,14 @@ from kaban_dispatcher.tokens import (
 
 DEFAULT_CONFIG_FILE = "kaban-dispatcher.toml"
 PLACEHOLDERS = ("board", "card", "run", "lane", "run_dir", "skill_file")
-ADAPTERS = ("command", "claude", "antigravity")
+ADAPTERS = ("command", "claude", "antigravity", "opencode")
 EFFORTS = ("low", "medium", "high", "xhigh", "max")
 PERMISSION_MODES = ("acceptEdits", "auto", "bypassPermissions", "dontAsk", "plan")
 ANTIGRAVITY_MODES = ("accept-edits", "auto", "plan")
 WORKTREE_CLEANUPS = ("on-done", "always", "never")
 _MAX_BUDGET_USD = 100_000.0
-_AGENT_ADAPTERS = ("claude", "antigravity")
+_AGENT_ADAPTERS = ("claude", "antigravity", "opencode")
+_SKIP_PERMISSIONS_ADAPTERS = ("antigravity", "opencode")
 _AGENT_ONLY_KEYS = (
     "model",
     "effort",
@@ -45,11 +46,15 @@ _CLAUDE_ONLY_KEYS = (
 _ANTIGRAVITY_ONLY_KEYS = (
     "mode",
     "sandbox",
-    "skip_permissions",
+)
+_OPENCODE_ONLY_KEYS = (
+    "agent",
+    "server_url",
 )
 _DEFAULT_COMMANDS: dict[str, tuple[str, ...]] = {
     "claude": ("claude",),
     "antigravity": ("agy",),
+    "opencode": ("opencode",),
 }
 
 _BOARD_KEY = re.compile(r"[a-z][a-z0-9]{1,19}")
@@ -84,6 +89,8 @@ class Timing:
     kill_grace: float = 10
     exit_grace: float = 30
     stop_timeout: float = 30
+    monitor_interval: float = 30.0
+    stall_threshold: float = 300.0
 
 
 @dataclass(frozen=True)
@@ -123,6 +130,9 @@ class Profile:
     mode: str | None = None
     sandbox: bool = False
     skip_permissions: bool = False
+    agent: str | None = None
+    server_url: str | None = None
+    default_eta_seconds: float | None = None
 
 
 @dataclass(frozen=True)
@@ -165,6 +175,8 @@ _TIMING_RANGES: dict[str, tuple[float, float, float]] = {
     "kill_grace": (10, 0.1, 600),
     "exit_grace": (30, 0, 3_600),
     "stop_timeout": (30, 1, 3_600),
+    "monitor_interval": (30.0, 1.0, 3_600.0),
+    "stall_threshold": (300.0, 10.0, 86_400.0),
 }
 
 
@@ -534,6 +546,19 @@ def _max_budget_usd(table: _Table) -> float | None:
     return budget
 
 
+def _default_eta_seconds(table: _Table) -> float | None:
+    key = table.key("default_eta_seconds")
+    value = table.get("default_eta_seconds")
+    if value is None:
+        return None
+    if type(value) not in (int, float) or not math.isfinite(value):
+        raise ConfigError(key, f"{key}: must be a number")
+    seconds = float(value)
+    if not 10.0 <= seconds <= 604_800.0:
+        raise ConfigError(key, f"{key}: must be from 10.0 to 604800.0")
+    return seconds
+
+
 def _repos(table: _Table, base: Path) -> dict[str, Path]:
     repos_table = table.table("repos")
     if len(repos_table.data) > 200:
@@ -560,6 +585,28 @@ def _base_branch(table: _Table) -> str | None:
         key = table.key("base_branch")
         raise ConfigError(key, f"{key}: must not start with '-'")
     return branch
+
+
+def _agent(table: _Table) -> str | None:
+    agent = _single_line(table, "agent")
+    if agent is not None and agent.startswith("-"):
+        key = table.key("agent")
+        raise ConfigError(key, f"{key}: must not start with '-'")
+    return agent
+
+
+def _opencode_server_url(table: _Table) -> str | None:
+    url = table.string("server_url")
+    if url is None:
+        return None
+    if not _is_server_url(url):
+        key = table.key("server_url")
+        raise ConfigError(
+            key,
+            f"{key}: must be http:// or https://, a host and an optional "
+            "port, with no path, query, fragment or user name",
+        )
+    return url
 
 
 def _env(table: _Table) -> dict[str, str]:
@@ -621,6 +668,7 @@ def _profile(name: str, table: _Table, actor: str, base: Path) -> Profile:
     timeout = table.number("timeout", 3600, 0.1, 604_800)
     max_parallel = table.integer("max_parallel", 1, 1, 64)
     output_limit = table.integer("output_limit", 1_048_576, 1024, 1_073_741_824)
+    default_eta_seconds = _default_eta_seconds(table)
     env = _env(table)
     inherit_env = _inherit_env(table)
     if adapter in _AGENT_ADAPTERS:
@@ -640,7 +688,8 @@ def _profile(name: str, table: _Table, actor: str, base: Path) -> Profile:
                 key = table.key(agent_key)
                 raise ConfigError(
                     key,
-                    f"{key}: only supported when adapter is 'claude' or 'antigravity'",
+                    f"{key}: only supported when adapter is 'claude', "
+                    "'antigravity', or 'opencode'",
                 )
         model = None
         effort = None
@@ -666,7 +715,6 @@ def _profile(name: str, table: _Table, actor: str, base: Path) -> Profile:
     if adapter == "antigravity":
         mode = table.choice("mode", ANTIGRAVITY_MODES)
         sandbox = table.boolean("sandbox", False)
-        skip_permissions = table.boolean("skip_permissions", False)
     else:
         for agy_key in _ANTIGRAVITY_ONLY_KEYS:
             if table.has(agy_key):
@@ -676,7 +724,28 @@ def _profile(name: str, table: _Table, actor: str, base: Path) -> Profile:
                 )
         mode = None
         sandbox = False
+    if adapter in _SKIP_PERMISSIONS_ADAPTERS:
+        skip_permissions = table.boolean("skip_permissions", False)
+    else:
+        if table.has("skip_permissions"):
+            key = table.key("skip_permissions")
+            raise ConfigError(
+                key,
+                f"{key}: only supported when adapter is 'antigravity' or 'opencode'",
+            )
         skip_permissions = False
+    if adapter == "opencode":
+        agent = _agent(table)
+        server_url = _opencode_server_url(table)
+    else:
+        for opencode_key in _OPENCODE_ONLY_KEYS:
+            if table.has(opencode_key):
+                key = table.key(opencode_key)
+                raise ConfigError(
+                    key, f"{key}: only supported when adapter is 'opencode'"
+                )
+        agent = None
+        server_url = None
     table.refuse_unknown()
     return Profile(
         name=name,
@@ -703,6 +772,9 @@ def _profile(name: str, table: _Table, actor: str, base: Path) -> Profile:
         mode=mode,
         sandbox=sandbox,
         skip_permissions=skip_permissions,
+        agent=agent,
+        server_url=server_url,
+        default_eta_seconds=default_eta_seconds,
     )
 
 
@@ -838,6 +910,7 @@ def _profile_json(profile: Profile) -> dict[str, Any]:
         "timeout": profile.timeout,
         "max_parallel": profile.max_parallel,
         "output_limit": profile.output_limit,
+        "default_eta_seconds": profile.default_eta_seconds,
         "env": dict.fromkeys(profile.env, "***"),
         "inherit_env": list(profile.inherit_env),
     }
@@ -866,6 +939,22 @@ def _profile_json(profile: Profile) -> dict[str, Any]:
                 "mode": profile.mode,
                 "sandbox": profile.sandbox,
                 "skip_permissions": profile.skip_permissions,
+                "repos_dir": _path_text(profile.repos_dir),
+                "repos": {key: str(path) for key, path in profile.repos.items()},
+                "worktree": profile.worktree,
+                "base_branch": profile.base_branch,
+                "cleanup_worktree": profile.cleanup_worktree,
+            }
+        )
+    elif profile.adapter == "opencode":
+        data.update(
+            {
+                "adapter": profile.adapter,
+                "model": profile.model,
+                "effort": profile.effort,
+                "agent": profile.agent,
+                "skip_permissions": profile.skip_permissions,
+                "server_url": profile.server_url,
                 "repos_dir": _path_text(profile.repos_dir),
                 "repos": {key: str(path) for key, path in profile.repos.items()},
                 "worktree": profile.worktree,

@@ -147,6 +147,25 @@ class KabanApi:
         body = {"lane": lane, "actor": actor, "lane_revision": lane_revision}
         return await self._send("POST", path, body, auth=True)
 
+    async def set_card_eta(
+        self,
+        board: str,
+        card: str,
+        actor: str,
+        *,
+        eta: str | None = None,
+        eta_status: str | None = None,
+        eta_note: str | None = None,
+    ) -> dict[str, Any]:
+        path = f"/api/v1/boards/{_part(board)}/cards/{_part(card)}/eta"
+        body: dict[str, Any] = {
+            "actor": actor,
+            "eta": eta,
+            "eta_status": eta_status,
+            "eta_note": eta_note,
+        }
+        return await self._send("PUT", path, body, auth=True)
+
     # -- plumbing ------------------------------------------------------------
 
     @staticmethod
