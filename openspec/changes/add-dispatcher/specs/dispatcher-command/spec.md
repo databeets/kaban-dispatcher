@@ -34,7 +34,7 @@ The program SHALL be run as `kaban-dispatcher [--config <file>] [--check]`, or w
 - **THEN** the exit status is 0 and standard output is one line matching `^kaban-dispatcher [0-9]+\.[0-9]+\.[0-9]+$`
 
 ### Requirement: Order of the start
-A start SHALL go in this order: the configuration (exit 3 on an error), the lock on the state directory (exit 3), one `dispatcher.started` line, reaching the server (exit 4), the identity check (exit 5, or 3 for another actor), connecting the event stream, and then the start-up sweep. Nothing SHALL be claimed before the identity check has passed.
+A start SHALL go in this order: the configuration (exit 3 on an error), the lock on the state directory (exit 3), one `dispatcher.started` line, reaching the server (exit 4), the identity check (exit 5, or 3 for another actor), connecting the event stream, the process records ("Records left from an earlier life"), and then the start-up sweep. Nothing SHALL be claimed before the identity check has passed.
 
 #### Scenario: Started line first
 - **GIVEN** the server is running
@@ -175,12 +175,38 @@ At any sweep, before it reports `failed` an open run of its own that it does not
 - **THEN** `S` records `SIGTERM`, no process of `S`'s process group is left, and `r1` has `state` `"failed"` with a `note` that contains `restarted`
 
 ### Requirement: A group whose first process has exited
-When no process has the recorded `pgid` but a process group of that id still has members, the dispatcher SHALL end that group as "A command left by a killed dispatcher is ended" states, without comparing a start time: an id is not given to a new process while a group of that id exists.
+When no process has the recorded `pgid` but a process group of that id still has members, the dispatcher SHALL end that group as "A command left by a killed dispatcher is ended" states only if at least one member's own start time lies between `start_time` and `start_time` plus `max_seconds`. Otherwise it SHALL send no signal, remove the record and log one `command.record-dropped` line at `warn` with `reason` `no-match`.
 
 #### Scenario: A child left in the group while no dispatcher ran
 - **GIVEN** `C` with `kill_grace = 1`, the dispatcher is running, `S` starts a child process in its own process group that sleeps, records the child's process id, and exits 0 when it receives `SIGUSR1`; card `<id>` was moved to `work` and its run `r1` is `running`; the dispatcher is then killed with `SIGKILL`, and the checker then sends `S` `SIGUSR1` and waits until `S` has exited
 - **WHEN** the dispatcher is started again and 5 seconds pass
-- **THEN** the child process is not running, and `r1` has `state` `"failed"` with a `note` that contains `restarted`
+- **THEN** the child process, started during `S`'s life, is not running, and `r1` has `state` `"failed"` with a `note` that contains `restarted`
+
+#### Scenario: A group whose members started too late is left alone
+- **GIVEN** card `<id>` is in `work` with run `r1` claimed through the API by `dispatcher`; the checker has started a process group of its own whose first process has exited and whose one member sleeps, and has written `F/state/processes/build-<id>-r1.json` with that group's id as `pgid`, a `start_time` 86,400 seconds before the member's start and `max_seconds` 21
+- **WHEN** the dispatcher is started and 5 seconds pass
+- **THEN** the member has received no signal and is still running, the record file no longer exists, the log has one `command.record-dropped` line with `reason` `"no-match"`, and `r1` has `state` `"failed"` with a `note` that contains `restarted`
+
+### Requirement: Records left from an earlier life
+At start, after the identity check and before the first claim, the dispatcher SHALL read every record in `<state_dir>/processes/`. A record whose run is open and its own is left to the sweep. Otherwise (the run ended, is another's, or its card, board or run is gone) it SHALL end the recorded process when alive and matching, logging `command.stopping` with `reason` `restarted`, and remove the record. A record whose run cannot be read for passing trouble SHALL be kept for the next sweep.
+
+#### Scenario: A command whose run the owner ended meanwhile
+- **GIVEN** `C` with `kill_grace = 1`, the dispatcher is running, `S` sleeps, card `<id>` was moved to `work` and its run `r1` is `running`, the dispatcher is then killed with `SIGKILL`, and the owner then reports `failed` on `r1` directly to the server with the note `Stop.`
+- **WHEN** the dispatcher is started again and 5 seconds pass
+- **THEN** `S` records `SIGTERM` and no process of `S`'s process group is left, `F/state/processes/build-<id>-r1.json` no longer exists, and `r1` still has `note` `"Stop."` and `ended_by` `"owner"`
+
+#### Scenario: A command that reported and kept running
+- **GIVEN** `C` with `kill_grace = 1` and `exit_grace = 30`, the dispatcher is running, `S` reports `done` and then sleeps, card `<id>` was moved to `work`, and once `r1` is `done` and before the card has moved the dispatcher is killed with `SIGKILL`
+- **WHEN** the dispatcher is started again and 5 seconds pass
+- **THEN** `S` records `SIGTERM` and no process of `S`'s process group is left, the record file no longer exists, `r1` still has `state` `"done"` and `ended_by` `"agent:stand-in"`, and the card is in `review`, moved by `dispatcher`
+
+### Requirement: A record that names the dispatcher is invalid
+A record whose `pgid` is not an integer above 1, or equals the dispatcher's own process group, its own process id or its parent's process group, SHALL be invalid: nothing SHALL be signalled, the record SHALL be removed with one `command.record-dropped` line at `warn` with `reason` `invalid`, and its run SHALL be handled as if it had no record.
+
+#### Scenario: A record naming the group the dispatcher runs in
+- **GIVEN** card `<id>` is in `work` with run `r1` claimed through the API by `dispatcher`, and the checker, which starts the dispatcher in its own process group, has written `F/state/processes/build-<id>-r1.json` with its own process group's id as `pgid`, its own start time as `start_time` and `max_seconds` 21
+- **WHEN** the dispatcher is started and 5 seconds pass
+- **THEN** the checker has received no signal, the dispatcher is still running, the record file no longer exists, the log has one `command.record-dropped` line with `reason` `"invalid"`, and `r1` has `state` `"failed"` with a `note` that contains `restarted`
 
 ### Requirement: Exit statuses
 The exit status SHALL be 0 after a stop in which every run held was reported, had ended, or had its report refused, after a clean `--check`, and for `--help` and `--version`; 1 after a stop with a run left unreported; 2 for a usage error; 3 for a configuration error, including a token of another actor, a file others may read, and a state directory in use; 4 when the server was not reached at start; 5 when the server refused the token; 6 when `--check` found a problem on the server's side.
