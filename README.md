@@ -321,6 +321,48 @@ max_parallel = 2
 "org/project" = "../repos/project"
 ```
 
+## Headless Pi adapter
+
+A profile may set `adapter = "pi"` (default is `"command"`). In `"pi"` mode:
+
+- `command` is optional and defaults to `["pi"]` (if `pi` is installed at `~/.local/bin/pi`, ensure `~/.local/bin` is on `PATH` or set `command = ["/Users/<you>/.local/bin/pi"]`, or a custom wrapper).
+- The dispatcher runs Pi non-interactively with `--mode json`, `--no-session`, `--append-system-prompt <system_context>`, and `-- <prompt>` (guaranteed not to start with `@`, avoiding Pi's `@file` attachment prefix). It runs directly in the resolved working directory (such as the isolated git worktree), streams live NDJSON events (`session`, `agent_start`, `turn_start`, `tool_execution_start`, `message_end`, `agent_settled`, `auto_retry_start`, `auto_retry_end`, `compaction_start`, etc.) to `<run_dir>/output.log` and `<run_dir>/pi-result.jsonl`, and accumulates turn/tool step activity, assistant text, and USD cost directly from stdout so log truncation never loses them.
+- Optional Pi profile keys (rejected on `adapter = "command"` profiles; `provider`, `offline`, and `approve` are Pi-only, `allowed_tools` is supported on `adapter = "pi"` and `adapter = "claude"`, while Claude-only, Antigravity-only, and OpenCode-only keys are rejected on `adapter = "pi"`):
+  - `provider`: optional provider name passed to `--provider` (requires `model` to be set).
+  - `model`: passed to `--model` (exact ID, fuzzy ID/name, or `provider/id`).
+  - `effort`: `off`, `minimal`, `low`, `medium`, `high`, `xhigh`, or `max` (passed to `--thinking`).
+  - `allowed_tools`: list of Pi tool names comma-joined for `--tools` (for example `["read", "grep", "find", "ls"]` for a read-only planner profile).
+  - `offline`: boolean (default `false`); passes `--offline` when `true` to skip startup catalog/version network checks (useful for local LLM servers).
+  - `approve`: boolean (default `false`); passes `--approve` when `true` to allow project `.pi/` resources in headless mode without prompting.
+  - `repos_dir`: base folder for safely resolving a card's `repo` (`owner/name` or `name`, rejecting path traversal).
+  - `repos`: optional `[profiles.<name>.repos]` map from a card's `repo` string to a local git repository path.
+  - `worktree`: boolean (default `true`); creates an isolated git worktree and writes `<run_dir>/worktree.json` using the same layout and branch rules as the Claude adapter.
+  - `base_branch`: base ref for new worktrees (default `"HEAD"`).
+  - `cleanup_worktree`: `"on-done"` (default), `"always"`, or `"never"`.
+- **`--mode json` exit-0 quirk handling**: Unlike `-p` text mode, `pi --mode json` returns exit status `0` even when the assistant ends with `stopReason` in `("error", "aborted", "length")`, `agent_settled.aborted` is `true`, or `auto_retry_end.success` is `false`. If the agent has not already reported a terminal outcome itself, the dispatcher inspects the streamed NDJSON summary (falling back to `<run_dir>/pi-result.jsonl`), sums `message.usage.cost.total` across assistant `message_end` events (without double-counting `turn_end`), and reports `done` only when exit status is `0`, recognized Pi events were seen, `agent_settled.aborted` is not `true`, `auto_retry_end` did not fail without recovery, and the final assistant `stopReason` is not in `("error", "aborted", "length")` (with no `errorMessage`). Otherwise it reports `failed` with the sanitized error or assistant text (preserving accumulated `cost_usd`), falling back to the standard exit cause when stdout holds no recognized Pi JSON events. When a worktree was used, a branch and `git diff --stat` summary footer is appended within the 4,000-character note cap.
+
+```toml
+[profiles.pi-local]
+adapter = "pi"
+reporter = "agent:pi-local"
+reporter_token_file = "pi-local.token"
+provider = "ollama"
+model = "qwen3-coder:32b"
+effort = "medium"
+allowed_tools = ["read", "grep", "find", "ls"]
+offline = true
+approve = true
+repos_dir = "../repos"
+worktree = true
+base_branch = "HEAD"
+cleanup_worktree = "on-done"
+timeout = 3600
+max_parallel = 2
+
+[profiles.pi-local.repos]
+"org/project" = "../repos/project"
+```
+
 ## Example profile for a generic command harness
 
 Not exercised by any test. The program and option names are placeholders for whichever coding agent is set up to run headless:

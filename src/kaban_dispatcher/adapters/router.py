@@ -8,6 +8,7 @@ from kaban_dispatcher.adapters.base import Adapter, Handle, Leftover, RunContext
 from kaban_dispatcher.adapters.claude import ClaudeAdapter
 from kaban_dispatcher.adapters.command import CommandAdapter
 from kaban_dispatcher.adapters.opencode import OpenCodeAdapter
+from kaban_dispatcher.adapters.pi import PiAdapter
 from kaban_dispatcher.config import ConfigError, Profile
 from kaban_dispatcher.log import Log
 from kaban_dispatcher.worktree import WorktreeManager
@@ -29,11 +30,13 @@ class AdapterRouter:
             log, config_dir, base_env, worktrees=worktrees
         )
         self._opencode = OpenCodeAdapter(log, config_dir, base_env, worktrees=worktrees)
+        self._pi = PiAdapter(log, config_dir, base_env, worktrees=worktrees)
         self._adapters: dict[str, Adapter] = {
             "command": self._command,
             "claude": self._claude,
             "antigravity": self._antigravity,
             "opencode": self._opencode,
+            "pi": self._pi,
         }
 
     def _for(self, profile: Profile) -> Adapter:

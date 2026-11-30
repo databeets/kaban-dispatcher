@@ -21,14 +21,16 @@ from kaban_dispatcher.tokens import (
 
 DEFAULT_CONFIG_FILE = "kaban-dispatcher.toml"
 PLACEHOLDERS = ("board", "card", "run", "lane", "run_dir", "skill_file")
-ADAPTERS = ("command", "claude", "antigravity", "opencode")
+ADAPTERS = ("command", "claude", "antigravity", "opencode", "pi")
 EFFORTS = ("low", "medium", "high", "xhigh", "max")
+PI_EFFORTS = ("off", "minimal", "low", "medium", "high", "xhigh", "max")
 PERMISSION_MODES = ("acceptEdits", "auto", "bypassPermissions", "dontAsk", "plan")
 ANTIGRAVITY_MODES = ("accept-edits", "auto", "plan")
 WORKTREE_CLEANUPS = ("on-done", "always", "never")
 _MAX_BUDGET_USD = 100_000.0
-_AGENT_ADAPTERS = ("claude", "antigravity", "opencode")
+_AGENT_ADAPTERS = ("claude", "antigravity", "opencode", "pi")
 _SKIP_PERMISSIONS_ADAPTERS = ("antigravity", "opencode")
+_ALLOWED_TOOLS_ADAPTERS = ("claude", "pi")
 _AGENT_ONLY_KEYS = (
     "model",
     "effort",
@@ -40,7 +42,6 @@ _AGENT_ONLY_KEYS = (
 )
 _CLAUDE_ONLY_KEYS = (
     "permission_mode",
-    "allowed_tools",
     "max_budget_usd",
 )
 _ANTIGRAVITY_ONLY_KEYS = (
@@ -51,10 +52,16 @@ _OPENCODE_ONLY_KEYS = (
     "agent",
     "server_url",
 )
+_PI_ONLY_KEYS = (
+    "provider",
+    "offline",
+    "approve",
+)
 _DEFAULT_COMMANDS: dict[str, tuple[str, ...]] = {
     "claude": ("claude",),
     "antigravity": ("agy",),
     "opencode": ("opencode",),
+    "pi": ("pi",),
 }
 
 _BOARD_KEY = re.compile(r"[a-z][a-z0-9]{1,19}")
@@ -132,6 +139,9 @@ class Profile:
     skip_permissions: bool = False
     agent: str | None = None
     server_url: str | None = None
+    provider: str | None = None
+    offline: bool = False
+    approve: bool = False
     default_eta_seconds: float | None = None
 
 
@@ -595,6 +605,14 @@ def _agent(table: _Table) -> str | None:
     return agent
 
 
+def _provider(table: _Table) -> str | None:
+    provider = _single_line(table, "provider")
+    if provider is not None and provider.startswith("-"):
+        key = table.key("provider")
+        raise ConfigError(key, f"{key}: must not start with '-'")
+    return provider
+
+
 def _opencode_server_url(table: _Table) -> str | None:
     url = table.string("server_url")
     if url is None:
@@ -673,7 +691,7 @@ def _profile(name: str, table: _Table, actor: str, base: Path) -> Profile:
     inherit_env = _inherit_env(table)
     if adapter in _AGENT_ADAPTERS:
         model = _single_line(table, "model")
-        effort = table.choice("effort", EFFORTS)
+        effort = table.choice("effort", PI_EFFORTS if adapter == "pi" else EFFORTS)
         repos_dir = table.path_value("repos_dir", base)
         repos = _repos(table, base)
         worktree = table.boolean("worktree", True)
@@ -689,7 +707,7 @@ def _profile(name: str, table: _Table, actor: str, base: Path) -> Profile:
                 raise ConfigError(
                     key,
                     f"{key}: only supported when adapter is 'claude', "
-                    "'antigravity', or 'opencode'",
+                    "'antigravity', 'opencode', or 'pi'",
                 )
         model = None
         effort = None
@@ -700,7 +718,6 @@ def _profile(name: str, table: _Table, actor: str, base: Path) -> Profile:
         cleanup_worktree = "on-done"
     if adapter == "claude":
         permission_mode = table.choice("permission_mode", PERMISSION_MODES)
-        allowed_tools = _allowed_tools(table)
         max_budget_usd = _max_budget_usd(table)
     else:
         for claude_key in _CLAUDE_ONLY_KEYS:
@@ -710,8 +727,17 @@ def _profile(name: str, table: _Table, actor: str, base: Path) -> Profile:
                     key, f"{key}: only supported when adapter is 'claude'"
                 )
         permission_mode = None
-        allowed_tools = ()
         max_budget_usd = None
+    if adapter in _ALLOWED_TOOLS_ADAPTERS:
+        allowed_tools = _allowed_tools(table)
+    else:
+        if table.has("allowed_tools"):
+            key = table.key("allowed_tools")
+            raise ConfigError(
+                key,
+                f"{key}: only supported when adapter is 'claude' or 'pi'",
+            )
+        allowed_tools = ()
     if adapter == "antigravity":
         mode = table.choice("mode", ANTIGRAVITY_MODES)
         sandbox = table.boolean("sandbox", False)
@@ -746,6 +772,21 @@ def _profile(name: str, table: _Table, actor: str, base: Path) -> Profile:
                 )
         agent = None
         server_url = None
+    if adapter == "pi":
+        provider = _provider(table)
+        if provider is not None and model is None:
+            key = table.key("provider")
+            raise ConfigError(key, f"{key}: requires model to be set")
+        offline = table.boolean("offline", False)
+        approve = table.boolean("approve", False)
+    else:
+        for pi_key in _PI_ONLY_KEYS:
+            if table.has(pi_key):
+                key = table.key(pi_key)
+                raise ConfigError(key, f"{key}: only supported when adapter is 'pi'")
+        provider = None
+        offline = False
+        approve = False
     table.refuse_unknown()
     return Profile(
         name=name,
@@ -774,6 +815,9 @@ def _profile(name: str, table: _Table, actor: str, base: Path) -> Profile:
         skip_permissions=skip_permissions,
         agent=agent,
         server_url=server_url,
+        provider=provider,
+        offline=offline,
+        approve=approve,
         default_eta_seconds=default_eta_seconds,
     )
 
@@ -955,6 +999,23 @@ def _profile_json(profile: Profile) -> dict[str, Any]:
                 "agent": profile.agent,
                 "skip_permissions": profile.skip_permissions,
                 "server_url": profile.server_url,
+                "repos_dir": _path_text(profile.repos_dir),
+                "repos": {key: str(path) for key, path in profile.repos.items()},
+                "worktree": profile.worktree,
+                "base_branch": profile.base_branch,
+                "cleanup_worktree": profile.cleanup_worktree,
+            }
+        )
+    elif profile.adapter == "pi":
+        data.update(
+            {
+                "adapter": profile.adapter,
+                "provider": profile.provider,
+                "model": profile.model,
+                "effort": profile.effort,
+                "allowed_tools": list(profile.allowed_tools),
+                "offline": profile.offline,
+                "approve": profile.approve,
                 "repos_dir": _path_text(profile.repos_dir),
                 "repos": {key: str(path) for key, path in profile.repos.items()},
                 "worktree": profile.worktree,

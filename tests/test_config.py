@@ -632,3 +632,54 @@ def test_opencode_profile_keys_and_cross_adapter_guard(tmp_path: Path) -> None:
         refused(tmp_path, profile_with(server_url="http://127.0.0.1:4096")).key
         == "profiles.stand-in.server_url"
     )
+
+
+def test_pi_profile_keys_and_cross_adapter_guard(tmp_path: Path) -> None:
+    data = {
+        "actor": "dispatcher",
+        "profiles": {
+            "pi-dev": {
+                "adapter": "pi",
+                "reporter": "agent:pi-dev",
+                "provider": "anthropic",
+                "model": "claude-sonnet-4-6",
+                "effort": "minimal",
+                "allowed_tools": ["read", "grep", "find", "ls"],
+                "offline": True,
+                "approve": True,
+            }
+        },
+    }
+    settings, _ = load_config(write(tmp_path, data))
+    p = settings.profiles["pi-dev"]
+    assert p.command == ("pi",)
+    assert p.provider == "anthropic"
+    assert p.model == "claude-sonnet-4-6"
+    assert p.effort == "minimal"
+    assert p.allowed_tools == ("read", "grep", "find", "ls")
+    assert p.offline is True
+    assert p.approve is True
+
+    # Pi-only keys rejected on command profiles.
+    assert refused(tmp_path, profile_with(provider="anthropic")).key == (
+        "profiles.stand-in.provider"
+    )
+    assert refused(tmp_path, profile_with(offline=True)).key == (
+        "profiles.stand-in.offline"
+    )
+    assert refused(tmp_path, profile_with(approve=True)).key == (
+        "profiles.stand-in.approve"
+    )
+
+    # provider without model rejected on pi profiles.
+    no_model = {
+        "actor": "dispatcher",
+        "profiles": {
+            "pi-dev": {
+                "adapter": "pi",
+                "reporter": "agent:pi-dev",
+                "provider": "anthropic",
+            }
+        },
+    }
+    assert refused(tmp_path, no_model).key == "profiles.pi-dev.provider"

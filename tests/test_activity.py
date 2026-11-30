@@ -15,6 +15,7 @@ from kaban_dispatcher.activity import (
 )
 from kaban_dispatcher.adapters.antigravity import _ResultCapture
 from kaban_dispatcher.adapters.opencode import _OpenCodeCapture
+from kaban_dispatcher.adapters.pi import _PiCapture
 from kaban_dispatcher.process import Process
 from tests.conftest import make_token
 from tests.test_worktree import init_repo
@@ -226,6 +227,36 @@ def test_opencode_capture_updates_activity_tracker() -> None:
     )
     assert tracker.step_count == 1
     assert tracker.last_step_summary == "Step 1 · retry"
+
+
+def test_pi_capture_updates_activity_tracker() -> None:
+    tracker = ActivityTracker(started_mono=10.0)
+    capture = _PiCapture(activity=tracker)
+
+    capture.feed(json.dumps({"type": "turn_start"}).encode())
+    assert tracker.step_count == 1
+    assert tracker.last_step_summary == "Step 1 · thinking"
+
+    capture.feed(
+        json.dumps(
+            {
+                "type": "tool_execution_start",
+                "toolCallId": "tc1",
+                "toolName": "edit",
+                "args": {"path": "foo.py"},
+            }
+        ).encode()
+    )
+    assert tracker.step_count == 1
+    assert tracker.last_step_summary == "Step 1 · edit"
+
+    capture.feed(json.dumps({"type": "auto_retry_start", "attempt": 1}).encode())
+    assert tracker.step_count == 1
+    assert tracker.last_step_summary == "Step 1 · retry"
+
+    capture.feed(json.dumps({"type": "compaction_start"}).encode())
+    assert tracker.step_count == 1
+    assert tracker.last_step_summary == "Step 1 · compacting"
 
 
 def test_latest_activity_mtime_ignores_initial_and_detects_writes(
