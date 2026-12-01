@@ -10,7 +10,7 @@
 
 It has no model inside. Any AI orchestration happens inside one lane, within the harness the dispatcher starts. Several dispatchers can run side by side, each serving its own runner profiles, on one machine or several; the server's claim rule makes sure a card is taken once.
 
-Status: the first change (`openspec/changes/add-dispatcher/`) is built and tested against a stand-in server of its own (2026-11-28). It has not yet run against a real Kaban server with runs.
+Status: built and tested against real SQLite Kaban servers (originating from `openspec/changes/archive/2026-11-28-add-dispatcher/`), supporting 5 adapters (`command`, `claude`, `antigravity`, `opencode`, `pi`), per-card git worktrees, periodic 30s ETA/stuck monitoring (`PUT .../eta`), and configurable concurrency.
 
 ## The same-user limit: read this first
 
@@ -389,6 +389,6 @@ with a skill file (`skills/<the lane's skill>.md`) telling the agent to read the
 - Install the OpenSpec CLI, for example with Homebrew: `brew install openspec`.
 - Turn off its usage telemetry before first use: `openspec config set telemetry.enabled false`, or set `OPENSPEC_TELEMETRY=0` (and `DO_NOT_TRACK=1`) when running it.
 
-## Licence
+## License
 
-Not chosen yet. Not released.
+[MIT](LICENSE) — Copyright (c) 2026 Dmitry Kachaev.
