@@ -20,7 +20,7 @@ What this version does to narrow accidental leaks: it refuses a configuration or
 
 ## What it needs from the Kaban server
 
-The Kaban server is a separate project. This program is only a client of its HTTP API and event stream, as specified in that project's OpenSpec changes: board workflows (lane kinds, `skill`, `runner`, actor kinds, `outcomes`), runs (claim, report, the card's run of its current visit, `run.changed` events), actor identity (tokens and `whoami`), comments and the stream ping. It never reads or writes the server's data files.
+The Kaban server is a separate project. This program is only a client of its HTTP API and event stream, as defined by Kaban's live OpenAPI contract (`cli/tests/openapi*.snapshot.json`) and test suites (`server/`, `cli/`, `web/`, and `e2e/`): board workflows (lane kinds, `skill`, `runner`, actor kinds, `outcomes`), runs (claim, report, the card's run of its current visit, `run.changed` events), actor identity (tokens and `whoami`), comments and the stream ping. It never reads or writes the server's data files.
 
 ## Building
 
