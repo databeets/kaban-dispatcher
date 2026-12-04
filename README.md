@@ -74,13 +74,14 @@ To use it on a board: make the board's `agent` lanes name a `skill` and a `runne
 
 ## Configuration
 
-One TOML file, read once at start-up: top-level keys and the tables `server`, `timing` and `profiles` (1 to 50 profiles, each a table named after a runner). Relative paths are taken from the configuration file's folder, not the working directory. Every key not marked required has the default shown; a key the configuration does not have, at any level, is an error, and every error names the key path (such as `profiles.planner.command[1]`).
+One TOML file, read once at start-up: top-level keys and the tables `server`, `timing` and `profiles` (1 to 50 profiles, each a table named after a runner). Relative paths are taken from the configuration file's folder, not the working directory, and a leading `~` is expanded. Every key not marked required has the default shown; a key the configuration does not have, at any level, is an error, and every error names the key path (such as `profiles.planner.command[1]`).
 
 ```toml
 actor = "dispatcher"            # required; this dispatcher's own actor name
 boards = ["factory"]            # optional; left out: every board on the server
 state_dir = "state"             # run folders, process records, `lock`; every folder 0700
-skills_dir = "skills"           # must exist; skill <name> is <skills_dir>/<name>.md
+skills_dir = "skills"           # must exist; skill <name> is <dir>/<name>/SKILL.md or <dir>/<name>.md
+# skills_dirs = ["~/work-skills/skills", "skills"]  # optional ordered list (first match wins); cannot be set with skills_dir
 max_runs = 4                    # 1..64, runs in progress in all
 log_file = "dispatcher.log"     # optional; every log line is also appended here
 
@@ -118,6 +119,7 @@ Rules worth knowing:
 
 - `actor` and each `reporter`: 1 to 100 characters on one line, no outer whitespace, no control characters; a `reporter` differs from `actor`.
 - `boards`: 1 to 100 distinct keys, each matching `[a-z][a-z0-9]{1,19}`. A named board that is not on the server is noted once per absence (`board.skipped` `board-missing`) and served once it exists.
+- `skills_dir` and `skills_dirs`: set either a single `skills_dir` (default `"skills"`) or an ordered list of 1 to 100 directories in `skills_dirs` (setting both is an error); every listed folder must exist. For a lane's skill `<name>`, the dispatcher searches each directory in order, checking `<dir>/<name>/SKILL.md` first and falling back to `<dir>/<name>.md` (the first directory with the skill wins). Skill names must be safe single-segment names (no `/` or `..`).
 - `command`: 1 to 100 strings, never passed through a shell. The placeholders `{board}`, `{card}`, `{run}`, `{lane}`, `{run_dir}` and `{skill_file}` are filled in; `{{` and `}}` give literal braces; any other brace is an error. The program (the first element) must be found at start-up: a name without `/` on the `PATH` the command would get, or a path with `/`, relative to the configuration file's folder.
 - Token files hold exactly one token (`kaban_` and 64 lowercase hexadecimal characters) and at most one line break. A token-shaped text anywhere else in the configuration is an error. The configuration file and every token file must be private to their owner (no read or write bits for group or others, `chmod 600`); otherwise the start is refused, naming the file. With a token file named, a plain `http://` address may only be `127.0.0.1` or `localhost`, as the Kaban client's rule says (`[::1]` is refused, and `http://localhost` is always reached at `127.0.0.1`); `https://` is not limited. A reporter's token must not be the dispatcher's. None of this protects a token from the command itself: see "The same-user limit" above.
 
@@ -377,7 +379,7 @@ reporter_token_file = "planner.token"
 env = { AGENT_MODEL = "a-model-name" }
 ```
 
-with a skill file (`skills/<the lane's skill>.md`) telling the agent to read the card with `kaban card show "$KABAN_CARD" --json`, write its results as comments, and finish with `kaban run report "$KABAN_CARD" "$KABAN_RUN" done --note "..."` (or `needs-input` or `failed`).
+with a skill file (`skills/<the lane's skill>/SKILL.md` or `skills/<the lane's skill>.md`) telling the agent to read the card with `kaban card show "$KABAN_CARD" --json`, write its results as comments, and finish with `kaban run report "$KABAN_CARD" "$KABAN_RUN" done --note "..."` (or `needs-input` or `failed`).
 
 ## How work is done here
 

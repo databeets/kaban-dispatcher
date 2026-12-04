@@ -1,6 +1,6 @@
 """`--check`: the configuration and what the dispatcher can see of the server."""
 
-from kaban_dispatcher.dispatch import read_skill
+from kaban_dispatcher.dispatch import read_skill, skill_candidate_paths
 from kaban_dispatcher.errors import Refused, TokenRefused, Transient
 from kaban_dispatcher.rules import served_lane
 from kaban_dispatcher.services import Services
@@ -66,11 +66,24 @@ async def run_check(services: Services) -> int:
                 reason="not-dispatcher",
             )
         for lane in lanes:
-            if read_skill(settings.skills_dir, lane.skill) is None:
+            if read_skill(settings.skills_dirs, lane.skill) is None:
                 found += 1
+                assert lane.skill is not None
+                candidates = skill_candidate_paths(settings.skills_dirs, lane.skill)
+                if candidates:
+                    searched = ", ".join(str(path) for path in candidates)
+                    message = (
+                        f"the skill file for {lane.skill} is missing or cannot "
+                        f"be read; searched: {searched}"
+                    )
+                else:
+                    message = (
+                        f"the skill file for {lane.skill} is missing or cannot "
+                        "be read (unsafe skill name)"
+                    )
                 log.emit(
                     "check.problem",
-                    f"the skill file for {lane.skill} is missing or cannot be read",
+                    message,
                     board=board,
                     subject="lane",
                     lane=lane.slug,

@@ -97,6 +97,7 @@ def test_defaults(tmp_path: Path) -> None:
     assert settings.boards is None
     assert settings.state_dir == tmp_path / "state"
     assert settings.skills_dir == tmp_path / "skills"
+    assert settings.skills_dirs == (tmp_path / "skills",)
     assert settings.max_runs == 4
     assert settings.log_file is None
     assert settings.server.url == "http://127.0.0.1:4100"
@@ -338,6 +339,73 @@ def test_skills_folder_missing(tmp_path: Path) -> None:
     assert refused(tmp_path, base(skills_dir="nowhere")).key == "skills_dir"
 
 
+def test_skills_dirs_valid_and_tilde_expansion(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fake_home = tmp_path / "home"
+    (fake_home / "work-skills").mkdir(parents=True)
+    folder = tmp_path / "cfg"
+    folder.mkdir()
+    (folder / "local-skills").mkdir()
+    elsewhere = tmp_path / "shared" / "skills"
+    elsewhere.mkdir(parents=True)
+    monkeypatch.setenv("HOME", str(fake_home))
+
+    settings, _ = load_config(
+        write(
+            folder,
+            base(skills_dirs=["~/work-skills", "local-skills", str(elsewhere)]),
+        )
+    )
+    expected_dirs = (
+        fake_home / "work-skills",
+        folder / "local-skills",
+        elsewhere,
+    )
+    assert settings.skills_dirs == expected_dirs
+    assert settings.skills_dir == fake_home / "work-skills"
+    serialized = settings_json(settings)
+    assert serialized["skills_dir"] == str(fake_home / "work-skills")
+    assert serialized["skills_dirs"] == [str(p) for p in expected_dirs]
+
+    # Single skills_dir also expands leading ~.
+    single, _ = load_config(write(folder, base(skills_dir="~/work-skills")))
+    assert single.skills_dir == fake_home / "work-skills"
+    assert single.skills_dirs == (fake_home / "work-skills",)
+
+
+def test_skills_dir_and_skills_dirs_both_set_refused(tmp_path: Path) -> None:
+    (tmp_path / "other").mkdir()
+    error = refused(tmp_path, base(skills_dir="skills", skills_dirs=["other"]))
+    assert error.key == "skills_dirs"
+    assert "skills_dir" in error.message and "skills_dirs" in error.message
+
+
+@pytest.mark.parametrize(
+    ("value", "key"),
+    [
+        ([], "skills_dirs"),
+        ("skills", "skills_dirs"),
+        (123, "skills_dirs"),
+        ([""], "skills_dirs[0]"),
+        (["skills", 42], "skills_dirs[1]"),
+        (["skills", "a\x00b"], "skills_dirs[1]"),
+        (["skills", "missing"], "skills_dirs[1]"),
+    ],
+)
+def test_skills_dirs_errors(tmp_path: Path, value: Any, key: str) -> None:
+    error = refused(tmp_path, base(skills_dirs=value))
+    assert error.key == key
+    assert key in error.message
+
+
+def test_skills_dirs_entry_not_a_directory(tmp_path: Path) -> None:
+    (tmp_path / "not-a-dir").write_text("file\n")
+    error = refused(tmp_path, base(skills_dirs=["not-a-dir"]))
+    assert error.key == "skills_dirs[0]"
+    assert "skills_dirs[0]" in error.message
+
+
 def test_state_dir_created_private(tmp_path: Path) -> None:
     settings, _ = load_config(write(tmp_path, base()))
     assert not settings.state_dir.exists()
@@ -478,6 +546,7 @@ def test_settings_json_for_c(tmp_path: Path) -> None:
         "boards": None,
         "state_dir": str(folder / "state"),
         "skills_dir": str(folder / "skills"),
+        "skills_dirs": [str(folder / "skills")],
         "max_runs": 4,
         "log_file": None,
         "server": {

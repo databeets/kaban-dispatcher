@@ -53,6 +53,51 @@ def test_a_served_lane_whose_skill_is_missing(build: FakeKaban, folder: Folder) 
     )
 
 
+def test_check_with_nested_skill_md(build: FakeKaban, folder: Folder) -> None:
+    (folder.path / "skills" / "do-work.md").unlink()
+    nested = folder.path / "skills" / "do-work"
+    nested.mkdir()
+    (nested / "SKILL.md").write_text("# Do work\n")
+    status, lines = check(folder)
+    assert status == 0
+    assert findings(lines, "check.problem") == []
+
+
+def test_check_with_multi_dir_skills_dirs_and_missing_reports_all_paths(
+    build: FakeKaban, folder: Folder
+) -> None:
+    work_skills = folder.path / "work-skills"
+    shared_skills = folder.path / "shared-skills"
+    work_skills.mkdir()
+    shared_skills.mkdir()
+    (shared_skills / "do-work").mkdir()
+    (shared_skills / "do-work" / "SKILL.md").write_text("# Shared do-work\n")
+
+    status, lines = check(folder, skills_dirs=[str(work_skills), str(shared_skills)])
+    assert status == 0
+    assert findings(lines, "check.problem") == []
+
+    # Remove the skill and verify --check reports every searched path in order.
+    (shared_skills / "do-work" / "SKILL.md").unlink()
+    status, lines = check(folder, skills_dirs=[str(work_skills), str(shared_skills)])
+    assert status == 6
+    (problem,) = findings(lines, "check.problem")
+    assert (problem["board"], problem["lane"], problem["reason"]) == (
+        "build",
+        "work",
+        "skill-missing",
+    )
+    message = str(problem["message"])
+    expected_paths = [
+        str(work_skills / "do-work" / "SKILL.md"),
+        str(work_skills / "do-work.md"),
+        str(shared_skills / "do-work" / "SKILL.md"),
+        str(shared_skills / "do-work.md"),
+    ]
+    positions = [message.index(path) for path in expected_paths]
+    assert positions == sorted(positions)
+
+
 def test_not_a_dispatcher_where_a_lane_is_served(
     build: FakeKaban, folder: Folder
 ) -> None:

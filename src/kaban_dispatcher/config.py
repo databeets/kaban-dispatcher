@@ -151,7 +151,7 @@ class Settings:
     actor: str
     boards: tuple[str, ...] | None
     state_dir: Path
-    skills_dir: Path
+    skills_dirs: tuple[Path, ...]
     max_runs: int
     log_file: Path | None
     server: Server
@@ -161,6 +161,10 @@ class Settings:
     @property
     def config_dir(self) -> Path:
         return self.config_file.parent
+
+    @property
+    def skills_dir(self) -> Path:
+        return self.skills_dirs[0]
 
     def serves_board(self, board: str) -> bool:
         return self.boards is None or board in self.boards
@@ -353,9 +357,14 @@ class _Table:
             text = default
         if text is None:
             return None
-        if text == "" or "\x00" in text:
-            raise ConfigError(self.key(name), f"{self.key(name)}: must be a path")
-        return Path(os.path.abspath(base / text))
+        return _resolve_path(self.key(name), text, base)
+
+
+def _resolve_path(key: str, text: str, base: Path) -> Path:
+    if text == "" or "\x00" in text:
+        raise ConfigError(key, f"{key}: must be a path")
+    expanded = os.path.expanduser(text)
+    return Path(os.path.abspath(base / expanded))
 
 
 def _scan_for_tokens(value: Any, path: str) -> None:
@@ -833,11 +842,41 @@ def _profiles(table: _Table, actor: str, base: Path) -> dict[str, Profile]:
     return profiles
 
 
-def _check_folders(settings: Settings) -> None:
-    if not settings.skills_dir.is_dir():
+def _skills_dirs(table: _Table, base: Path) -> tuple[tuple[Path, ...], bool]:
+    has_single = table.has("skills_dir")
+    has_multi = table.has("skills_dirs")
+    if has_single and has_multi:
+        table.get("skills_dir")
+        table.get("skills_dirs")
         raise ConfigError(
-            "skills_dir", f"skills_dir: {settings.skills_dir} is not an existing folder"
+            "skills_dirs",
+            "skills_dirs: cannot be set together with skills_dir",
         )
+    if has_multi:
+        table.get("skills_dir")
+        raw = table.get("skills_dirs")
+        if not isinstance(raw, list) or not 1 <= len(raw) <= 100:
+            raise ConfigError(
+                "skills_dirs", "skills_dirs: must be a list of 1 to 100 paths"
+            )
+        dirs: list[Path] = []
+        for index, item in enumerate(raw):
+            item_key = key_path("skills_dirs", index)
+            if not isinstance(item, str):
+                raise ConfigError(item_key, f"{item_key}: must be a string")
+            dirs.append(_resolve_path(item_key, item, base))
+        return tuple(dirs), True
+    table.get("skills_dirs")
+    skills_dir = table.path_value("skills_dir", base, "skills")
+    assert skills_dir is not None
+    return (skills_dir,), False
+
+
+def _check_folders(settings: Settings, *, used_skills_dirs: bool = False) -> None:
+    for index, directory in enumerate(settings.skills_dirs):
+        if not directory.is_dir():
+            key = key_path("skills_dirs", index) if used_skills_dirs else "skills_dir"
+            raise ConfigError(key, f"{key}: {directory} is not an existing folder")
     for profile in settings.profiles.values():
         if profile.workdir is not None and not profile.workdir.is_dir():
             key = f"profiles.{profile.name}.workdir"
@@ -903,27 +942,27 @@ def load_config(path: Path) -> tuple[Settings, Secrets]:
     actor = _actor(top, "actor")
     boards = _boards(top)
     state_dir = top.path_value("state_dir", base, "state")
-    skills_dir = top.path_value("skills_dir", base, "skills")
+    skills_dirs, used_skills_dirs = _skills_dirs(top, base)
     max_runs = top.integer("max_runs", 4, 1, 64)
     log_file = top.path_value("log_file", base)
     server = _server(top.table("server"), base)
     timing = _timing(top.table("timing"))
     profiles = _profiles(top, actor, base)
     top.refuse_unknown()
-    assert state_dir is not None and skills_dir is not None
+    assert state_dir is not None
     settings = Settings(
         config_file=config_file,
         actor=actor,
         boards=boards,
         state_dir=state_dir,
-        skills_dir=skills_dir,
+        skills_dirs=skills_dirs,
         max_runs=max_runs,
         log_file=log_file,
         server=server,
         timing=timing,
         profiles=profiles,
     )
-    _check_folders(settings)
+    _check_folders(settings, used_skills_dirs=used_skills_dirs)
     secrets = _read_tokens(settings)
     return settings, secrets
 
@@ -1033,6 +1072,7 @@ def settings_json(settings: Settings) -> dict[str, Any]:
         "boards": None if settings.boards is None else list(settings.boards),
         "state_dir": str(settings.state_dir),
         "skills_dir": str(settings.skills_dir),
+        "skills_dirs": [str(path) for path in settings.skills_dirs],
         "max_runs": settings.max_runs,
         "log_file": _path_text(settings.log_file),
         "server": {

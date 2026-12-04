@@ -106,6 +106,31 @@ def test_the_interval_sweep_finds_a_skill_created_later(
     assert len(program.events("card.skipped", card=card, reason="skill-missing")) == 1
 
 
+def test_dispatch_uses_skills_dirs_override_and_nested_skill_md(
+    build: FakeKaban, folder: Folder
+) -> None:
+    work_skills = folder.path / "work-skills"
+    base_skills = folder.path / "base-skills"
+    (work_skills / "do-work").mkdir(parents=True)
+    (base_skills / "do-work").mkdir(parents=True)
+    (work_skills / "do-work" / "SKILL.md").write_text("Work override skill.\n")
+    (base_skills / "do-work" / "SKILL.md").write_text("Base generic skill.\n")
+
+    program = started(
+        folder,
+        plan="report:done;exit:0",
+        skills_dirs=[str(work_skills), str(base_skills)],
+    )
+    card = build.card_in("build", "work")
+    wait_for(lambda: folder.standin.start_of(card), timeout=5)
+    start = folder.standin.start_of(card)
+    assert start is not None
+    assert start["files"]["skill.md"] == "Work override skill.\n"
+    wait_for(lambda: build.card_lane("build", card) == "review", timeout=5)
+    program.signal()
+    assert program.wait() == 0
+
+
 def test_a_replaced_workflow_is_swept_at_once(build: FakeKaban, folder: Folder) -> None:
     program = started(folder, timing={"sweep_interval": 600})
     card = build.card_in("build", "other")

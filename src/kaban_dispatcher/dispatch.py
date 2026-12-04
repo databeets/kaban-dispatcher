@@ -6,7 +6,7 @@ import os
 import re
 import stat
 import time
-from collections.abc import Coroutine
+from collections.abc import Coroutine, Sequence
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -78,22 +78,54 @@ def _eta_note_stem(note: str | None) -> str | None:
     return stem.strip()
 
 
-def read_skill(skills_dir: Path, name: str | None) -> bytes | None:
-    """The skill file's bytes, empty for a lane without a skill, None when missing."""
-    if name is None:
-        return b""
+def skill_candidate_paths(
+    skills_dirs: Path | Sequence[Path], name: str
+) -> tuple[Path, ...]:
+    """Candidate files for `name` in search order, or empty when `name` is unsafe."""
     if not safe_skill_name(name):
-        return None
-    path = skills_dir / f"{name}.md"
+        return ()
+    dirs = (skills_dirs,) if isinstance(skills_dirs, Path) else tuple(skills_dirs)
+    candidates: list[Path] = []
+    for directory in dirs:
+        base = Path(os.path.abspath(directory))
+        for candidate in (directory / name / "SKILL.md", directory / f"{name}.md"):
+            if Path(os.path.abspath(candidate)).is_relative_to(base):
+                candidates.append(candidate)
+    return tuple(candidates)
+
+
+def _read_candidate(path: Path) -> tuple[bool, bytes | None]:
+    """Read one skill candidate file, distinguishing absent paths from bad files."""
     try:
         info = os.stat(path)
-        if not stat.S_ISREG(info.st_mode) or info.st_size > MAX_SKILL_BYTES:
-            return None
+    except FileNotFoundError, NotADirectoryError:
+        if os.path.lexists(path):
+            return True, None
+        return False, None
+    except OSError:
+        return True, None
+    if not stat.S_ISREG(info.st_mode) or info.st_size > MAX_SKILL_BYTES:
+        return True, None
+    try:
         with path.open("rb") as file:
             data = file.read(MAX_SKILL_BYTES + 1)
     except OSError:
+        return True, None
+    return True, None if len(data) > MAX_SKILL_BYTES else data
+
+
+def read_skill(skills_dirs: Path | Sequence[Path], name: str | None) -> bytes | None:
+    """The skill file's bytes, empty for a lane without a skill, None when missing."""
+    if name is None:
+        return b""
+    candidates = skill_candidate_paths(skills_dirs, name)
+    if not candidates:
         return None
-    return None if len(data) > MAX_SKILL_BYTES else data
+    for path in candidates:
+        found, data = _read_candidate(path)
+        if found:
+            return data
+    return None
 
 
 class _SweepFailed(Exception):
@@ -723,14 +755,14 @@ class Dispatcher:
     def _schedule_actions(
         self, board: str, workflow: Workflow, cards: list[Card], only: str | None = None
     ) -> list[asyncio.Task[bool]]:
-        skills_dir = self.s.settings.skills_dir
+        skills_dirs = self.s.settings.skills_dirs
         actions = plan_board(
             board,
             workflow,
             cards,
             self._view(),
             self._slots(),
-            lambda name: read_skill(skills_dir, name),
+            lambda name: read_skill(skills_dirs, name),
             only=only,
         )
         claim_tasks: list[asyncio.Task[bool]] = []
