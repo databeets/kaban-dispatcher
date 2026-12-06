@@ -175,9 +175,16 @@ def test_default_config_resolution_precedence(tmp_path: Path) -> None:
         "kaban-dispatcher.toml"
     )
 
-    # 3a. $HOME/.config/databeets/config.toml WITH [dispatcher] is selected.
-    home_shared.write_text('[dispatcher]\nactor = "dispatcher"\n')
-    assert default_config_path({"HOME": str(fake_home)}) == home_shared
+    # 3a. $HOME/.config/databeets/config.toml WITH any of [dispatcher], [agents],
+    # [runners], [profiles] is selected.
+    for section_toml in (
+        '[dispatcher]\nactor = "dispatcher"\n',
+        '[agents]\nharness = "claude"\n',
+        '[runners.custom]\nmodel = "x"\n',
+        '[profiles.custom]\ncommand = ["echo"]\n',
+    ):
+        home_shared.write_text(section_toml)
+        assert default_config_path({"HOME": str(fake_home)}) == home_shared
 
     # XDG_CONFIG_HOME overrides HOME for config.toml and dispatcher.toml.
     xdg_shared = xdg_databeets / "config.toml"
@@ -324,3 +331,63 @@ def test_shared_config_without_dispatcher_falls_back_to_cwd_and_inherits_url(
     assert build.runs("build", card)[0]["claimed_by"] == "dispatcher"
     program.signal()
     assert program.wait() == 0
+
+
+def test_minimal_shared_config_discovered_checks_warns_and_dispatches(
+    kaban: FakeKaban, folder: Folder
+) -> None:
+    from tests.fake_kaban import workflow_w
+
+    kaban.create_board(
+        "build",
+        workflow_w(
+            lane_work={"skill": None, "runner": None},
+            lane_other={"skill": "do-work", "runner": "missing-runner"},
+        ),
+    )
+    (folder.path / "skills" / "work.md").write_text("Work skill.\n")
+    fake_home = folder.path / "home"
+    databeets = fake_home / ".config" / "databeets"
+    databeets.mkdir(parents=True)
+    brain = fake_home / "org-brain"
+    brain.mkdir()
+    shared = databeets / "config.toml"
+    shared.write_text(
+        f'url = "{kaban.url}"\n'
+        'org_brain = "~/org-brain"\n'
+        f'skills = ["{folder.path / "skills"}"]\n'
+        'unknown_top_flag = "ignored"\n'
+        "[agents]\n"
+        'harness = "command"\n'
+        f'command = ["{folder.standin.path}", "{{card}}", "{{run}}"]\n'
+        "yolo = true\n"
+        "env = { "
+        f'STANDIN_DIR = "{folder.standin.record}", '
+        'STANDIN_PLAN = "report:done;exit:0" '
+        "}\n"
+        "[timing]\n"
+        "sweep_interval = 1\n"
+        "start_timeout = 5\n"
+    )
+    shared.chmod(0o644)
+
+    env = {"HOME": str(fake_home), "XDG_CONFIG_HOME": ""}
+    check_prog = folder.run("--check", config=None, env=env, name="min-check")
+    assert check_prog.wait(timeout=10) == 0
+    warn_lines = check_prog.events("config.unknown_key")
+    assert [w["key"] for w in warn_lines] == ["unknown_top_flag"]
+
+    prog = folder.run(config=None, env=env, name="min-run")
+    prog.wait_line("config.unknown_key", timeout=5)
+    assert [w["key"] for w in prog.events("config.unknown_key")] == ["unknown_top_flag"]
+    prog.wait_line("sweep.finished")
+    card = kaban.card_in("build", "work")
+    wait_for(lambda: kaban.card_lane("build", card) == "review", timeout=5)
+    start = folder.standin.start_of(card)
+    assert start is not None
+    assert start["env"]["KABAN_SKILL"] == "work"
+    assert start["env"]["KABAN_RUNNER"] == "default"
+    assert start["env"]["KABAN_ACTOR"] == "dispatcher"
+    assert start["cwd"] == os.path.realpath(brain)
+    prog.signal()
+    assert prog.wait() == 0

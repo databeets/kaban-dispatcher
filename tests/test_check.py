@@ -303,3 +303,49 @@ def test_check_skills_by_type_validates_only_served_routes(
     assert [
         n for n in findings(lines, "check.note") if n.get("reason") == "profile-unused"
     ] == []
+
+
+def test_check_default_runner_slug_skill_and_unknown_key_warning(
+    kaban: FakeKaban, folder: Folder
+) -> None:
+    wf = workflow_w(
+        lane_work={"skill": None, "runner": None},
+        lane_other={"skill": None, "runner": "elsewhere"},
+    )
+    kaban.create_board("build", wf)
+    cfg = folder.path / "check-shared.toml"
+    cfg.write_text(
+        f'url = "{kaban.url}"\n'
+        f'skills = ["{folder.path / "skills"}"]\n'
+        f'state_dir = "{folder.path / "state"}"\n'
+        'bogus_setting = "ignored"\n'
+        "[agents]\n"
+        'harness = "command"\n'
+        f'command = ["{folder.standin.path}", "{{card}}", "{{run}}"]\n'
+    )
+
+    # Without skills/work.md, default skill (`work` = lane slug) is reported missing.
+    prog = folder.run("--check", config=cfg)
+    assert prog.wait(timeout=10) == 6
+    lines = prog.lines()
+    assert [w["key"] for w in findings(lines, "config.unknown_key")] == [
+        "bogus_setting"
+    ]
+    problems = findings(lines, "check.problem")
+    assert {(p["board"], p["lane"], p["reason"]) for p in problems} == {
+        ("build", "work", "skill-missing"),
+        ("build", "other", "skill-missing"),
+    }
+    assert any("work" in str(p["message"]) for p in problems)
+
+    # Create skills/work.md -> both work and other (falling back to default) pass.
+    # Synthesized `outside-text` is not flagged profile-unused.
+    (folder.path / "skills" / "work.md").write_text("Work.\n")
+    (folder.path / "skills" / "other.md").write_text("Other.\n")
+    prog2 = folder.run("--check", config=cfg)
+    assert prog2.wait(timeout=10) == 0
+    lines2 = prog2.lines()
+    assert findings(lines2, "check.problem") == []
+    assert [
+        n for n in findings(lines2, "check.note") if n.get("reason") == "profile-unused"
+    ] == []

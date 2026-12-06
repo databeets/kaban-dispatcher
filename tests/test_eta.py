@@ -56,6 +56,7 @@ def _card(
     depends_on: tuple[str, ...] = (),
     run: RunSummary | None = None,
     card_type: str | None = None,
+    source: str | None = None,
 ) -> Card:
     return Card(
         id=card_id,
@@ -66,6 +67,7 @@ def _card(
         run=run,
         ai_budget_usd=None,
         type=card_type,
+        source=source,
     )
 
 
@@ -351,3 +353,41 @@ def test_estimate_board_cards_uses_skills_by_type_effective_runner(
     assert estimates["task-0002"].remaining_seconds == 60.0
     # task-0004 falls back to amy-worker, so it waits 120s behind task-0001 -> 240s.
     assert estimates["task-0004"].remaining_seconds == 240.0
+
+
+def test_estimate_board_cards_with_default_runner_and_outside_text(
+    tmp_path: Path,
+) -> None:
+    history = EtaHistory(tmp_path / "eta-history.json")
+    history.record("work", "default", 150.0)
+    history.record("work", "outside-text", 90.0)
+    wf = _workflow(Lane("work", "agent", None, "unconfigured-host"))
+    profiles = {
+        "default": _profile("default", max_parallel=1),
+        "outside-text": _profile("outside-text", max_parallel=1),
+    }
+    cards = [
+        _card("task-0001", "work"),
+        _card("task-0002", "work", card_type="slack-amy"),
+        _card(
+            "task-0003",
+            "work",
+            card_type="duty:morning",
+            source="https://calendar.example.com/e/1",
+        ),
+    ]
+    estimates = estimate_board_cards(
+        NOW,
+        wf,
+        cards,
+        {},
+        max_runs=4,
+        profiles=profiles,
+        history=history,
+        default_runner="default",
+    )
+    # task-0001 runs first on default (150s); task-0003 is a duty -> default (300s);
+    # task-0002 routes to outside-text (90s) independently.
+    assert estimates["task-0001"].remaining_seconds == 150.0
+    assert estimates["task-0002"].remaining_seconds == 90.0
+    assert estimates["task-0003"].remaining_seconds == 300.0

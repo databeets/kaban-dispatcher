@@ -58,6 +58,7 @@ EVENTS: dict[str, tuple[str, tuple[str, ...]]] = {
     "dispatcher.stopped": ("info", ("exit_status",)),
     "usage.error": ("error", ()),
     "config.invalid": ("error", ("key",)),
+    "config.unknown_key": ("warn", ("key",)),
     "server.reachable": ("info", ()),
     "request.failed": ("warn", ("method", "path", "status", "retry_in")),
     "token.refused": ("error", ("method", "path")),

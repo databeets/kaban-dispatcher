@@ -373,6 +373,7 @@ class FakeKaban:
         repo: str | None = None,
         change: str | None = None,
         type: str | None = None,
+        source: str | None = None,
     ) -> JSON:
         with self.lock:
             board = self.board(key)
@@ -388,7 +389,7 @@ class FakeKaban:
                 "goal": None,
                 "impact": None,
                 "urgency": None,
-                "source": None,
+                "source": source,
                 "repo": repo,
                 "change": change,
                 "depends_on": list(depends_on or []),

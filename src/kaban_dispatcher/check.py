@@ -5,21 +5,53 @@ from collections.abc import Collection
 from kaban_dispatcher.dispatch import read_skill, skill_candidate_paths
 from kaban_dispatcher.errors import Refused, TokenRefused, Transient
 from kaban_dispatcher.model import Lane
-from kaban_dispatcher.rules import served_lane
+from kaban_dispatcher.rules import OUTSIDE_TEXT_RUNNER, served_lane
 from kaban_dispatcher.services import Services
 from kaban_dispatcher.start import identity_problem
 
 
-def _lane_skills_for_profiles(lane: Lane, profiles: Collection[str]) -> list[str]:
+def _effective_runner(
+    runner: str | None, profiles: Collection[str], default_runner: str | None
+) -> str | None:
+    if runner is not None and runner in profiles:
+        return runner
+    if default_runner is not None and default_runner in profiles:
+        return default_runner
+    return None
+
+
+def _lane_runners_for_profiles(
+    lane: Lane, profiles: Collection[str], default_runner: str | None = None
+) -> set[str]:
+    """Runners in `profiles` that can serve `lane` (base or `skills_by_type`)."""
+    runners: set[str] = set()
+    base = _effective_runner(lane.runner, profiles, default_runner)
+    if base is not None:
+        runners.add(base)
+    for _, route in lane.skills_by_type:
+        raw = route.runner if route.runner is not None else lane.runner
+        eff = _effective_runner(raw, profiles, default_runner)
+        if eff is not None:
+            runners.add(eff)
+    return runners
+
+
+def _lane_skills_for_profiles(
+    lane: Lane, profiles: Collection[str], default_runner: str | None = None
+) -> list[str]:
     """Distinct skill names on `lane` whose effective runner is in `profiles`."""
     skills: list[str] = []
     seen: set[str] = set()
-    if lane.runner in profiles and lane.skill is not None:
-        seen.add(lane.skill)
-        skills.append(lane.skill)
+    if _effective_runner(lane.runner, profiles, default_runner) is not None:
+        base_skill = lane.skill if lane.skill is not None else lane.slug
+        seen.add(base_skill)
+        skills.append(base_skill)
     for _, route in lane.skills_by_type:
         effective_runner = route.runner if route.runner is not None else lane.runner
-        if effective_runner in profiles and route.skill not in seen:
+        if (
+            _effective_runner(effective_runner, profiles, default_runner) is not None
+            and route.skill not in seen
+        ):
             seen.add(route.skill)
             skills.append(route.skill)
     return skills
@@ -70,10 +102,22 @@ async def run_check(services: Services) -> int:
         lanes = [
             lane
             for lane in workflow.lanes.values()
-            if served_lane(workflow, lane.slug, settings.profiles) is not None
+            if served_lane(
+                workflow,
+                lane.slug,
+                settings.profiles,
+                default_runner=settings.default_runner,
+            )
+            is not None
         ]
         for lane in lanes:
-            used.update(lane.possible_runners() & set(settings.profiles))
+            used.update(
+                _lane_runners_for_profiles(
+                    lane, settings.profiles, settings.default_runner
+                )
+            )
+        if lanes and OUTSIDE_TEXT_RUNNER in settings.profiles:
+            used.add(OUTSIDE_TEXT_RUNNER)
         found = 0
         if lanes and settings.actor not in workflow.dispatchers:
             found += 1
@@ -85,7 +129,9 @@ async def run_check(services: Services) -> int:
                 reason="not-dispatcher",
             )
         for lane in lanes:
-            for skill_name in _lane_skills_for_profiles(lane, settings.profiles):
+            for skill_name in _lane_skills_for_profiles(
+                lane, settings.profiles, settings.default_runner
+            ):
                 if read_skill(settings.skills_dirs, skill_name) is None:
                     found += 1
                     candidates = skill_candidate_paths(settings.skills_dirs, skill_name)

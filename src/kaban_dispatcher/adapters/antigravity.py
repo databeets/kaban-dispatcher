@@ -270,7 +270,7 @@ def build_argv(
         argv.extend(["--mode", profile.mode])
     if profile.sandbox:
         argv.append("--sandbox")
-    if profile.skip_permissions:
+    if profile.skip_permissions or profile.yolo:
         argv.append("--dangerously-skip-permissions")
     return argv
 

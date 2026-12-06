@@ -130,7 +130,6 @@ def test_defaults(tmp_path: Path) -> None:
         ({"max_runs": 65}, "max_runs"),
         ({"max_runs": 2.0}, "max_runs"),
         ({"max_runs": True}, "max_runs"),
-        ({"judge": "on"}, "judge"),
         ({"boards": ["build", "Spare"]}, "boards[1]"),
         ({"boards": ["build", "build"]}, "boards[1]"),
         ({"boards": []}, "boards"),
@@ -144,8 +143,6 @@ def test_defaults(tmp_path: Path) -> None:
         ({"server": {"url": "ftp://127.0.0.1"}}, "server.url"),
         ({"server": {"url": "http://127.0.0.1:99999"}}, "server.url"),
         ({"server": {"url": 4100}}, "server.url"),
-        ({"server": {"port": 1}}, "server.port"),
-        ({"timing": {"jitter": 1}}, "timing.jitter"),
         ({"timing": {"sweep_interval": True}}, "timing.sweep_interval"),
         ({"timing": {"sweep_interval": "30"}}, "timing.sweep_interval"),
         ({"timing": {"retry_initial": 2, "retry_max": 1}}, "timing.retry_max"),
@@ -196,9 +193,18 @@ def test_decimal_timings(tmp_path: Path) -> None:
     assert settings.timing.sweep_interval == 0.5
 
 
-def test_unknown_key_in_a_profile(tmp_path: Path) -> None:
-    error = refused(tmp_path, profile_with(comand=["S"]))
-    assert error.key == "profiles.stand-in.comand"
+def test_unknown_keys_warn_instead_of_crashing(tmp_path: Path) -> None:
+    data = profile_with(comand=["S"])
+    data["judge"] = "on"
+    data["server"] = {"port": 1}
+    data["timing"] = {"jitter": 1}
+    settings, _ = load_config(write(tmp_path, data))
+    assert settings.warnings == (
+        "server.port: unknown key",
+        "timing.jitter: unknown key",
+        "profiles.stand-in.comand: unknown key",
+        "judge: unknown key",
+    )
 
 
 @pytest.mark.parametrize("value", [10.0, 360, 604_800.0])
@@ -230,8 +236,6 @@ def test_default_eta_seconds_invalid(tmp_path: Path, value: Any) -> None:
         ({"command": ["S", "a\u0000b"]}, "profiles.stand-in.command[1]"),
         ({"command": ["S", "x" * 4097]}, "profiles.stand-in.command[1]"),
         ({"command": ["S", 3]}, "profiles.stand-in.command[1]"),
-        ({"reporter": "dispatcher"}, "profiles.stand-in.reporter"),
-        ({"reporter": None}, "profiles.stand-in.reporter"),
         ({"reporter": "a\tb"}, "profiles.stand-in.reporter"),
         ({"timeout": 0.05}, "profiles.stand-in.timeout"),
         ({"timeout": 604_801}, "profiles.stand-in.timeout"),
@@ -621,15 +625,62 @@ def test_settings_json_for_c(tmp_path: Path) -> None:
     assert token not in repr(found)
 
 
-def test_shared_configuration_file_is_refused(tmp_path: Path) -> None:
-    path = write(tmp_path, base())
+def test_reporter_relaxed_without_tokens_and_strict_with_tokens(
+    tmp_path: Path,
+) -> None:
+    # Without tokens: reporter may equal actor, or be omitted (defaults to actor).
+    same_cfg = write(tmp_path, profile_with(reporter="dispatcher"), name="same.toml")
+    same_settings, _ = load_config(same_cfg)
+    assert same_settings.profiles["stand-in"].reporter == "dispatcher"
+
+    omitted_data = profile_with()
+    del omitted_data["profiles"]["stand-in"]["reporter"]
+    omitted_settings, _ = load_config(write(tmp_path, omitted_data, name="omit.toml"))
+    assert omitted_settings.profiles["stand-in"].reporter == "dispatcher"
+
+    # With any token configured: reporter != actor and required reporter remain strict.
+    tok = make_token()
+    (tmp_path / "d.token").write_text(tok)
+    same_with_tok = profile_with(reporter="dispatcher")
+    same_with_tok["server"] = {"token_file": "d.token"}
+    assert refused(tmp_path, same_with_tok).key == "profiles.stand-in.reporter"
+
+    omit_with_tok = profile_with()
+    del omit_with_tok["profiles"]["stand-in"]["reporter"]
+    omit_with_tok["server"] = {"token_ref": "env:D_TOK"}
+    assert refused(tmp_path, omit_with_tok).key == "profiles.stand-in.reporter"
+
+    same_with_rep_tok = profile_with(
+        reporter="dispatcher", reporter_token_ref="env:R_TOK"
+    )
+    assert refused(tmp_path, same_with_rep_tok).key == "profiles.stand-in.reporter"
+
+
+def test_shared_configuration_file_mode_relaxed_without_tokens_and_enforced_with_tokens(
+    tmp_path: Path,
+) -> None:
+    # Without tokens: non-0600 permissions are accepted.
+    no_tok_path = write(tmp_path, base(), name="notok.toml")
     for mode in (0o644, 0o620, 0o604):
-        path.chmod(mode)
-        with pytest.raises(ConfigError) as caught:
-            load_config(path)
-        assert str(path) in caught.value.message
-    path.chmod(0o600)
-    load_config(path)
+        no_tok_path.chmod(mode)
+        load_config(no_tok_path)
+
+    # With server token_file, server token_ref, or reporter token_ref: 0600 is enforced.
+    (tmp_path / "d.token").write_text(make_token())
+    variants = [
+        with_token_file(tmp_path, make_token().encode()),
+        base(server={"token_ref": "env:D_TOK"}),
+        profile_with(reporter_token_ref="env:R_TOK"),
+    ]
+    for idx, data in enumerate(variants):
+        path = write(tmp_path, data, name=f"tok-{idx}.toml")
+        for mode in (0o644, 0o620, 0o604):
+            path.chmod(mode)
+            with pytest.raises(ConfigError) as caught:
+                load_config(path, env={"D_TOK": make_token(), "R_TOK": make_token()})
+            assert str(path) in caught.value.message
+        path.chmod(0o600)
+        load_config(path, env={"D_TOK": make_token(), "R_TOK": make_token()})
 
 
 @pytest.mark.parametrize("which", ["server", "reporter"])
@@ -1077,3 +1128,224 @@ def test_shared_config_toml_with_dispatcher_table(tmp_path: Path) -> None:
     s2, _ = load_config(shared_override, env={})
     assert s2.server.url == "http://127.0.0.1:4333"
     assert s2.skills_dirs == (tmp_path / "override-skills",)
+
+
+# -- step 2: shared config, [agents], [runners], yolo, outside-text -----------
+
+
+def test_minimal_shared_config_toml_defaults(tmp_path: Path) -> None:
+    fake_home = tmp_path / "home"
+    skills_dir = fake_home / ".config" / "databeets" / "skills"
+    skills_dir.mkdir(parents=True)
+    cfg = fake_home / ".config" / "databeets" / "config.toml"
+    cfg.write_text(
+        'url       = "http://127.0.0.1:4180"\n'
+        'org_brain = "~/org-brain"\n'
+        'repos_dir = "~/repos/databeets"\n'
+        'skills    = ["~/.config/databeets/skills"]\n'
+        "\n"
+        "[agents]\n"
+        'harness = "claude"\n'
+        'model   = "claude-sonnet-4-6"\n'
+        "yolo    = true\n"
+        "\n"
+        "[runners.context-analyst]\n"
+        'model  = "claude-opus-4-6"\n'
+        'effort = "high"\n'
+    )
+    cfg.chmod(0o644)
+    settings, secrets = load_config(cfg, env={"HOME": str(fake_home)})
+    assert secrets.dispatcher_token is None
+    assert settings.warnings == ()
+    assert settings.actor == "dispatcher"
+    assert settings.state_dir == (
+        fake_home / ".local" / "share" / "databeets" / "dispatcher"
+    )
+    assert settings.skills_dirs == (skills_dir,)
+    assert settings.server.url == "http://127.0.0.1:4180"
+    assert settings.org_brain == fake_home / "org-brain"
+    assert settings.default_runner == "default"
+
+    default_p = settings.profiles["default"]
+    assert default_p.adapter == "claude"
+    assert default_p.command == ("claude",)
+    assert default_p.model == "claude-sonnet-4-6"
+    assert default_p.yolo is True
+    assert default_p.reporter == "dispatcher"
+    assert default_p.workdir == fake_home / "org-brain"
+    assert default_p.repos_dir == fake_home / "repos" / "databeets"
+
+    ca = settings.profiles["context-analyst"]
+    assert ca.adapter == "claude"
+    assert ca.command == ("claude",)
+    assert ca.model == "claude-opus-4-6"
+    assert ca.effort == "high"
+    assert ca.yolo is True
+    assert ca.reporter == "dispatcher"
+    assert ca.workdir == fake_home / "org-brain"
+    assert ca.repos_dir == fake_home / "repos" / "databeets"
+
+    ot = settings.profiles["outside-text"]
+    assert ot.adapter == "claude"
+    assert ot.model == "claude-sonnet-4-6"
+    assert ot.yolo is False
+    assert ot.skip_permissions is False
+    assert ot.worktree is False
+    assert ot.workdir == fake_home / "org-brain"
+    assert ot.repos_dir is None
+    assert ot.permission_mode == "dontAsk"
+    assert ot.allowed_tools == (
+        "Read",
+        "Write",
+        "Edit",
+        "Glob",
+        "Grep",
+        "Bash(kaban *)",
+        "mcp__slack__*",
+    )
+    assert ot.enforces_outside_text is True
+
+    serialized = settings_json(settings)
+    assert serialized["default_runner"] == "default"
+    assert serialized["org_brain"] == str(fake_home / "org-brain")
+    assert serialized["profiles"]["default"]["yolo"] is True
+    assert serialized["profiles"]["context-analyst"]["yolo"] is True
+    assert "yolo" not in serialized["profiles"]["outside-text"]
+
+
+def test_defaults_alias_and_agy_harness_alias(tmp_path: Path) -> None:
+    (tmp_path / "skills").mkdir()
+    cfg = tmp_path / "config.toml"
+    cfg.write_text('[defaults]\nharness = "agy"\nmodel = "gemini-3-pro"\nyolo = true\n')
+    settings, _ = load_config(cfg, env={"HOME": str(tmp_path)})
+    assert settings.default_runner == "default"
+    default_p = settings.profiles["default"]
+    assert default_p.adapter == "antigravity"
+    assert default_p.command == ("agy",)
+    assert default_p.model == "gemini-3-pro"
+    assert default_p.yolo is True
+    ot = settings.profiles["outside-text"]
+    assert ot.adapter == "antigravity"
+    assert ot.yolo is False
+    assert ot.worktree is False
+    assert ot.enforces_outside_text is False
+
+
+def test_runners_inheritance_adapter_switch_and_env_merge(tmp_path: Path) -> None:
+    (tmp_path / "skills").mkdir()
+    (tmp_path / "repos" / "a").mkdir(parents=True)
+    cfg = tmp_path / "config.toml"
+    cfg.write_text(
+        "[agents]\n"
+        'harness = "claude"\n'
+        'model = "claude-sonnet-4-6"\n'
+        'permission_mode = "dontAsk"\n'
+        "yolo = true\n"
+        "timeout = 1800\n"
+        'env = { A = "1", B = "2" }\n'
+        'repos = { "org/a" = "repos/a" }\n'
+        "\n"
+        "[runners.pi-worker]\n"
+        'harness = "pi"\n'
+        'model = "qwen3-coder:32b"\n'
+        'effort = "off"\n'
+        'env = { B = "3", C = "4" }\n'
+    )
+    settings, _ = load_config(cfg, env={"HOME": str(tmp_path)})
+    pi_p = settings.profiles["pi-worker"]
+    assert pi_p.adapter == "pi"
+    assert pi_p.command == ("pi",)
+    assert pi_p.model == "qwen3-coder:32b"
+    assert pi_p.effort == "off"
+    assert pi_p.permission_mode is None
+    assert pi_p.yolo is True
+    assert pi_p.timeout == 1800
+    assert dict(pi_p.env) == {"A": "1", "B": "3", "C": "4"}
+    assert dict(pi_p.repos) == {"org/a": tmp_path / "repos" / "a"}
+
+
+def test_partial_agents_with_explicit_default_runner(tmp_path: Path) -> None:
+    (tmp_path / "skills").mkdir()
+    cfg = tmp_path / "dispatcher.toml"
+    cfg.write_text(
+        'default_runner = "coder"\n'
+        "[agents]\n"
+        "yolo = true\n"
+        "timeout = 900\n"
+        "[runners.coder]\n"
+        'harness = "pi"\n'
+        'model = "local-model"\n'
+    )
+    settings, _ = load_config(cfg)
+    assert settings.default_runner == "coder"
+    assert "default" not in settings.profiles
+    assert settings.profiles["coder"].yolo is True
+    assert settings.profiles["coder"].timeout == 900
+    ot = settings.profiles["outside-text"]
+    assert ot.adapter == "pi"
+    assert ot.yolo is False
+    assert ot.worktree is False
+    assert ot.allowed_tools == ("read", "write", "edit", "grep", "find", "ls")
+    assert ot.enforces_outside_text is True
+
+    bad = tmp_path / "bad.toml"
+    bad.write_text(
+        cfg.read_text().replace('default_runner = "coder"', 'default_runner = "nope"')
+    )
+    with pytest.raises(ConfigError) as caught:
+        load_config(bad)
+    assert caught.value.key == "default_runner"
+
+
+def test_outside_text_user_overrides_via_runners_and_profiles(tmp_path: Path) -> None:
+    (tmp_path / "skills").mkdir()
+    brain = tmp_path / "brain"
+    brain.mkdir()
+    cfg = tmp_path / "config.toml"
+    cfg.write_text(
+        'org_brain = "brain"\n'
+        "[agents]\n"
+        'harness = "claude"\n'
+        'model = "claude-sonnet-4-6"\n'
+        "yolo = true\n"
+        "[runners.outside-text]\n"
+        'model = "claude-haiku-4-5"\n'
+    )
+    settings, _ = load_config(cfg, env={"HOME": str(tmp_path)})
+    ot = settings.profiles["outside-text"]
+    assert ot.model == "claude-haiku-4-5"
+    assert ot.yolo is False
+    assert ot.worktree is False
+    assert ot.workdir == brain
+    assert ot.permission_mode == "dontAsk"
+    assert ot.enforces_outside_text is True
+
+
+def test_yolo_accepted_on_all_adapters_and_plaintext_token_still_fatal(
+    tmp_path: Path,
+) -> None:
+    (tmp_path / "skills").mkdir()
+    for adapter in ("command", "claude", "antigravity", "opencode", "pi"):
+        prof: dict[str, Any] = {"adapter": adapter, "yolo": True}
+        if adapter == "command":
+            prof["command"] = [sys.executable]
+        p_cfg = write(
+            tmp_path,
+            {"actor": "dispatcher", "profiles": {"p": prof}},
+            name=f"{adapter}.toml",
+        )
+        p_cfg.chmod(0o644)
+        s, _ = load_config(p_cfg)
+        assert s.profiles["p"].yolo is True
+        assert settings_json(s)["profiles"]["p"]["yolo"] is True
+
+    # Even without token files and with 0644 config, plaintext token stays fatal.
+    leaked = write(
+        tmp_path,
+        profile_with(env={"KEY": make_token()}),
+        name="leaked.toml",
+    )
+    leaked.chmod(0o644)
+    with pytest.raises(ConfigError) as caught:
+        load_config(leaked)
+    assert caught.value.key == "profiles.stand-in.env.KEY"

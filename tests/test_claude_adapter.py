@@ -6,6 +6,7 @@ import json
 import os
 import stat
 import sys
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -433,6 +434,24 @@ def test_argv_budget_precedence_and_flags(tmp_path: Path) -> None:
     )
     argv2 = build_argv(ctx_fallback, settings.config_dir, None, tmp_path)
     assert argv2[argv2.index("--max-budget-usd") + 1] == "3.0"
+    assert "--dangerously-skip-permissions" not in argv2
+
+    # yolo passes --dangerously-skip-permissions only when permission_mode is unset.
+    yolo_no_pm = context(
+        tmp_path / "run3",
+        profile=replace(prof, permission_mode=None, yolo=True),
+    )
+    argv_yolo = build_argv(yolo_no_pm, settings.config_dir, None, tmp_path)
+    assert "--dangerously-skip-permissions" in argv_yolo
+    assert "--permission-mode" not in argv_yolo
+
+    yolo_with_pm = context(
+        tmp_path / "run4",
+        profile=replace(prof, permission_mode="dontAsk", yolo=True),
+    )
+    argv_pm = build_argv(yolo_with_pm, settings.config_dir, None, tmp_path)
+    assert argv_pm[argv_pm.index("--permission-mode") + 1] == "dontAsk"
+    assert "--dangerously-skip-permissions" not in argv_pm
 
 
 def test_api_report_omits_cost_and_question_on_running(build: FakeKaban) -> None:

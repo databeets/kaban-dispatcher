@@ -18,13 +18,14 @@ from kaban_dispatcher.tokens import (
     expand_user_path,
     holds_token,
     parse_secret_ref,
-    read_private_file,
+    read_regular_file,
     read_token_file,
     resolve_secret_ref,
 )
 
 DEFAULT_CONFIG_FILE = "kaban-dispatcher.toml"
 DEFAULT_SERVER_URL = "http://127.0.0.1:4180"
+DEFAULT_SHARED_STATE_DIR = "~/.local/share/databeets/dispatcher"
 PLACEHOLDERS = ("board", "card", "run", "lane", "run_dir", "skill_file")
 ADAPTERS = ("command", "claude", "antigravity", "opencode", "pi")
 EFFORTS = ("low", "medium", "high", "xhigh", "max")
@@ -32,10 +33,64 @@ PI_EFFORTS = ("off", "minimal", "low", "medium", "high", "xhigh", "max")
 PERMISSION_MODES = ("acceptEdits", "auto", "bypassPermissions", "dontAsk", "plan")
 ANTIGRAVITY_MODES = ("accept-edits", "auto", "plan")
 WORKTREE_CLEANUPS = ("on-done", "always", "never")
+OUTSIDE_TEXT_CLAUDE_TOOLS = (
+    "Read",
+    "Write",
+    "Edit",
+    "Glob",
+    "Grep",
+    "Bash(kaban *)",
+    "mcp__slack__*",
+)
+OUTSIDE_TEXT_PI_TOOLS = ("read", "write", "edit", "grep", "find", "ls")
 _MAX_BUDGET_USD = 100_000.0
+_SHARED_BITS = 0o066
 _AGENT_ADAPTERS = ("claude", "antigravity", "opencode", "pi")
 _SKIP_PERMISSIONS_ADAPTERS = ("antigravity", "opencode")
 _ALLOWED_TOOLS_ADAPTERS = ("claude", "pi")
+_DISPATCHER_CONFIG_TABLES = ("dispatcher", "agents", "runners", "profiles")
+_SHARED_TOP_LEVEL_KEYS = frozenset(
+    {
+        "url",
+        "org_brain",
+        "repos_dir",
+        "skills",
+        "dispatcher",
+        "agents",
+        "defaults",
+        "runners",
+        "profiles",
+        "server",
+        "client",
+        "inlets",
+        "kaban",
+        "amy",
+        "workflows",
+        "backup",
+        "backups",
+        "actor",
+        "boards",
+        "state_dir",
+        "skills_dir",
+        "skills_dirs",
+        "max_runs",
+        "log_file",
+        "timing",
+        "default_runner",
+    }
+)
+_SHARED_SERVER_KEYS = frozenset(
+    {
+        "port",
+        "host",
+        "db",
+        "storage",
+        "identity",
+        "data_dir",
+        "workflows_dir",
+        "backups_dir",
+    }
+)
 _AGENT_ONLY_KEYS = (
     "model",
     "effort",
@@ -61,6 +116,31 @@ _PI_ONLY_KEYS = (
     "provider",
     "offline",
     "approve",
+)
+_ALL_PROFILE_KEYS = frozenset(
+    {
+        "harness",
+        "adapter",
+        "command",
+        "reporter",
+        "reporter_token_file",
+        "reporter_token_ref",
+        "workdir",
+        "timeout",
+        "max_parallel",
+        "output_limit",
+        "default_eta_seconds",
+        "env",
+        "inherit_env",
+        "yolo",
+        "allowed_tools",
+        "skip_permissions",
+        *_AGENT_ONLY_KEYS,
+        *_CLAUDE_ONLY_KEYS,
+        *_ANTIGRAVITY_ONLY_KEYS,
+        *_OPENCODE_ONLY_KEYS,
+        *_PI_ONLY_KEYS,
+    }
 )
 _DEFAULT_COMMANDS: dict[str, tuple[str, ...]] = {
     "claude": ("claude",),
@@ -150,6 +230,8 @@ class Profile:
     offline: bool = False
     approve: bool = False
     default_eta_seconds: float | None = None
+    yolo: bool = False
+    enforces_outside_text: bool = True
 
 
 @dataclass(frozen=True)
@@ -164,6 +246,9 @@ class Settings:
     server: Server
     timing: Timing
     profiles: Mapping[str, Profile]
+    default_runner: str | None = None
+    org_brain: Path | None = None
+    warnings: tuple[str, ...] = ()
 
     @property
     def config_dir(self) -> Path:
@@ -270,17 +355,19 @@ def fill_placeholders(text: str, values: Mapping[str, str]) -> str:
 
 
 class _Table:
-    """One table of the file: typed reads with key paths, unknown keys refused."""
+    """One table of the file: typed reads with key paths, unknown keys warned."""
 
     def __init__(
         self,
         data: Mapping[str, Any],
         path: str,
         env: Mapping[str, str] | None = None,
+        warnings: list[str] | None = None,
     ) -> None:
         self.data = data
         self.path = path
         self.env = env
+        self.warnings = warnings if warnings is not None else []
         self.read: set[str] = set()
 
     def key(self, name: str) -> str:
@@ -293,10 +380,14 @@ class _Table:
     def has(self, name: str) -> bool:
         return name in self.data
 
-    def refuse_unknown(self) -> None:
+    def mark_read(self, *names: str) -> None:
+        self.read.update(names)
+
+    def warn_unknown(self) -> None:
         for name in self.data:
             if name not in self.read:
-                raise ConfigError(self.key(name), f"{self.key(name)}: unknown key")
+                key = self.key(name)
+                self.warnings.append(f"{key}: unknown key")
 
     def string(self, name: str, *, required: bool = False) -> str | None:
         value = self.get(name)
@@ -360,7 +451,7 @@ class _Table:
             value = {}
         if not isinstance(value, dict):
             raise ConfigError(self.key(name), f"{self.key(name)}: must be a table")
-        return _Table(value, self.key(name), self.env)
+        return _Table(value, self.key(name), self.env, self.warnings)
 
     def path_value(
         self, name: str, base: Path, default: str | None = None
@@ -404,9 +495,9 @@ def _scan_for_tokens(value: Any, path: str) -> None:
 _MAX_CONFIG_BYTES = 16 * 1024 * 1024
 
 
-def _parse_file(path: Path) -> dict[str, Any]:
+def _parse_file(path: Path) -> tuple[dict[str, Any], int]:
     try:
-        raw = read_private_file(path, _MAX_CONFIG_BYTES)
+        raw, mode = read_regular_file(path, _MAX_CONFIG_BYTES)
     except PrivateFileError as error:
         raise ConfigError(None, f"the configuration file: {error}") from None
     if len(raw) > _MAX_CONFIG_BYTES:
@@ -416,7 +507,7 @@ def _parse_file(path: Path) -> dict[str, Any]:
     except UnicodeDecodeError:
         raise ConfigError(None, f"the configuration file {path} is not UTF-8") from None
     try:
-        return tomllib.loads(text)
+        return tomllib.loads(text), mode
     except tomllib.TOMLDecodeError as error:
         line = getattr(error, "lineno", None)
         if not isinstance(line, int):
@@ -427,9 +518,49 @@ def _parse_file(path: Path) -> dict[str, Any]:
         ) from None
 
 
-def _actor(table: _Table, name: str) -> str:
-    value = table.string(name, required=True)
-    assert value is not None
+def _table_has_any_key(table: Any, keys: tuple[str, ...]) -> bool:
+    return isinstance(table, Mapping) and any(
+        key in table and table[key] is not None for key in keys
+    )
+
+
+def _config_uses_tokens(raw_data: Mapping[str, Any]) -> bool:
+    """Whether any token file or secret ref is configured anywhere in `raw_data`."""
+    if _table_has_any_key(raw_data.get("server"), ("token_file", "token_ref")):
+        return True
+    containers: list[Mapping[str, Any]] = [raw_data]
+    dispatcher_section = raw_data.get("dispatcher")
+    if isinstance(dispatcher_section, Mapping):
+        if _table_has_any_key(
+            dispatcher_section.get("server"), ("token_file", "token_ref")
+        ):
+            return True
+        containers.append(dispatcher_section)
+    for container in containers:
+        for group_name in ("profiles", "runners"):
+            group = container.get(group_name)
+            if isinstance(group, Mapping):
+                for entry in group.values():
+                    if _table_has_any_key(
+                        entry, ("reporter_token_file", "reporter_token_ref")
+                    ):
+                        return True
+        for defaults_name in ("agents", "defaults"):
+            if _table_has_any_key(
+                container.get(defaults_name),
+                ("reporter_token_file", "reporter_token_ref"),
+            ):
+                return True
+    return False
+
+
+def _actor(table: _Table, name: str, *, default: str | None = None) -> str:
+    if default is not None and table.get(name) is None:
+        value = default
+    else:
+        raw = table.string(name, required=True)
+        assert raw is not None
+        value = raw
     if not is_actor_name(value):
         raise ConfigError(
             table.key(name),
@@ -468,7 +599,7 @@ def _validate_secret_ref(key: str, raw: str | None) -> str | None:
     return raw
 
 
-def _server(table: _Table, base: Path) -> Server:
+def _server(table: _Table, base: Path, *, allow_shared_keys: bool = False) -> Server:
     url = table.string("url")
     if url is None:
         url = DEFAULT_SERVER_URL
@@ -484,7 +615,9 @@ def _server(table: _Table, base: Path) -> Server:
         key = table.key("token_ref")
         raise ConfigError(key, f"{key}: cannot be set together with token_file")
     token_ref = _validate_secret_ref(table.key("token_ref"), raw_ref)
-    table.refuse_unknown()
+    if allow_shared_keys:
+        table.mark_read(*_SHARED_SERVER_KEYS)
+    table.warn_unknown()
     return Server(url=url, token_file=token_file, token_ref=token_ref)
 
 
@@ -501,7 +634,7 @@ def _timing(table: _Table) -> Timing:
         name: table.number(name, default, low, high)
         for name, (default, low, high) in _TIMING_RANGES.items()
     }
-    table.refuse_unknown()
+    table.warn_unknown()
     timing = Timing(**values)
     if timing.retry_max < timing.retry_initial:
         key = table.key("retry_max")
@@ -709,20 +842,74 @@ def _inherit_env(table: _Table) -> tuple[str, ...]:
     return tuple(value)
 
 
-def _profile(name: str, table: _Table, actor: str, base: Path) -> Profile:
+def _resolve_adapter(table: _Table, default: str = "command") -> str:
+    has_harness = table.has("harness")
+    has_adapter = table.has("adapter")
+    harness = table.string("harness")
+    adapter = table.string("adapter")
+    if has_harness and has_adapter and harness is not None and adapter is not None:
+        key = table.key("adapter")
+        raise ConfigError(key, f"{key}: cannot be set together with harness")
+    if harness is not None:
+        mapped = "antigravity" if harness == "agy" else harness
+        if mapped not in ADAPTERS:
+            opts = ", ".join(ADAPTERS)
+            key = table.key("harness")
+            raise ConfigError(key, f"{key}: must be one of {opts} (or agy)")
+        return mapped
+    if adapter is not None:
+        if adapter not in ADAPTERS:
+            opts = ", ".join(ADAPTERS)
+            key = table.key("adapter")
+            raise ConfigError(key, f"{key}: must be one of {opts}")
+        return adapter
+    return default
+
+
+def _default_reporter_name(name: str, actor: str, *, uses_token: bool) -> str:
+    if not uses_token:
+        return actor
+    candidate = f"agent:{name}"
+    return candidate if candidate != actor else f"runner:{name}"
+
+
+def _profile(
+    name: str,
+    table: _Table,
+    actor: str,
+    base: Path,
+    *,
+    uses_token: bool = True,
+    require_reporter: bool = True,
+    default_workdir: Path | None = None,
+    default_repos_dir: Path | None = None,
+) -> tuple[Profile, bool, bool]:
     if not is_profile_name(name):
         raise ConfigError(
             table.path,
             f"{table.path}: a profile name must be 1 to 100 characters on one line",
         )
-    adapter = table.choice("adapter", ADAPTERS, default="command")
-    assert adapter is not None
+    adapter = _resolve_adapter(table, default="command")
     default_cmd = _DEFAULT_COMMANDS.get(adapter)
     command = _command(table, default=default_cmd)
-    reporter = _actor(table, "reporter")
-    if reporter == actor:
-        key = table.key("reporter")
-        raise ConfigError(key, f"{key}: must differ from actor")
+    reporter_raw = table.string("reporter")
+    if reporter_raw is None:
+        if uses_token and require_reporter:
+            key = table.key("reporter")
+            raise ConfigError(key, f"{key}: required")
+        reporter = _default_reporter_name(name, actor, uses_token=uses_token)
+    else:
+        if not is_actor_name(reporter_raw):
+            key = table.key("reporter")
+            raise ConfigError(
+                key,
+                f"{key}: must be 1 to 100 characters on one line, without "
+                "outer whitespace or control characters",
+            )
+        if uses_token and reporter_raw == actor:
+            key = table.key("reporter")
+            raise ConfigError(key, f"{key}: must differ from actor")
+        reporter = reporter_raw
     reporter_token_file = table.path_value("reporter_token_file", base)
     raw_reporter_ref = table.string("reporter_token_ref")
     if reporter_token_file is not None and raw_reporter_ref is not None:
@@ -733,17 +920,25 @@ def _profile(name: str, table: _Table, actor: str, base: Path) -> Profile:
     reporter_token_ref = _validate_secret_ref(
         table.key("reporter_token_ref"), raw_reporter_ref
     )
-    workdir = table.path_value("workdir", base)
+    explicit_workdir = table.path_value("workdir", base)
+    workdir = explicit_workdir if explicit_workdir is not None else default_workdir
+    has_explicit_workdir = explicit_workdir is not None
     timeout = table.number("timeout", 3600, 0.1, 604_800)
     max_parallel = table.integer("max_parallel", 1, 1, 64)
     output_limit = table.integer("output_limit", 1_048_576, 1024, 1_073_741_824)
     default_eta_seconds = _default_eta_seconds(table)
     env = _env(table)
     inherit_env = _inherit_env(table)
+    yolo = table.boolean("yolo", False)
+    has_explicit_repos_dir = False
     if adapter in _AGENT_ADAPTERS:
         model = _single_line(table, "model")
         effort = table.choice("effort", PI_EFFORTS if adapter == "pi" else EFFORTS)
-        repos_dir = table.path_value("repos_dir", base)
+        explicit_repos_dir = table.path_value("repos_dir", base)
+        has_explicit_repos_dir = explicit_repos_dir is not None
+        repos_dir = (
+            explicit_repos_dir if explicit_repos_dir is not None else default_repos_dir
+        )
         repos = _repos(table, base)
         worktree = table.boolean("worktree", True)
         base_branch = _base_branch(table)
@@ -838,51 +1033,319 @@ def _profile(name: str, table: _Table, actor: str, base: Path) -> Profile:
         provider = None
         offline = False
         approve = False
-    table.refuse_unknown()
-    return Profile(
-        name=name,
-        command=command,
-        reporter=reporter,
-        reporter_token_file=reporter_token_file,
-        reporter_token_ref=reporter_token_ref,
-        workdir=workdir,
-        timeout=timeout,
-        max_parallel=max_parallel,
-        output_limit=output_limit,
-        env=env,
-        inherit_env=inherit_env,
-        adapter=adapter,
-        model=model,
-        effort=effort,
-        permission_mode=permission_mode,
-        allowed_tools=allowed_tools,
-        max_budget_usd=max_budget_usd,
-        repos_dir=repos_dir,
-        repos=repos,
-        worktree=worktree,
-        base_branch=base_branch,
-        cleanup_worktree=cleanup_worktree,
-        mode=mode,
-        sandbox=sandbox,
-        skip_permissions=skip_permissions,
-        agent=agent,
-        server_url=server_url,
-        provider=provider,
-        offline=offline,
-        approve=approve,
-        default_eta_seconds=default_eta_seconds,
+    table.warn_unknown()
+    enforces_outside_text = (
+        adapter in _ALLOWED_TOOLS_ADAPTERS if name == "outside-text" else True
+    )
+    return (
+        Profile(
+            name=name,
+            command=command,
+            reporter=reporter,
+            reporter_token_file=reporter_token_file,
+            reporter_token_ref=reporter_token_ref,
+            workdir=workdir,
+            timeout=timeout,
+            max_parallel=max_parallel,
+            output_limit=output_limit,
+            env=env,
+            inherit_env=inherit_env,
+            adapter=adapter,
+            model=model,
+            effort=effort,
+            permission_mode=permission_mode,
+            allowed_tools=allowed_tools,
+            max_budget_usd=max_budget_usd,
+            repos_dir=repos_dir,
+            repos=repos,
+            worktree=worktree,
+            base_branch=base_branch,
+            cleanup_worktree=cleanup_worktree,
+            mode=mode,
+            sandbox=sandbox,
+            skip_permissions=skip_permissions,
+            agent=agent,
+            server_url=server_url,
+            provider=provider,
+            offline=offline,
+            approve=approve,
+            default_eta_seconds=default_eta_seconds,
+            yolo=yolo,
+            enforces_outside_text=enforces_outside_text,
+        ),
+        has_explicit_workdir,
+        has_explicit_repos_dir,
     )
 
 
-def _profiles(table: _Table, actor: str, base: Path) -> dict[str, Profile]:
-    profiles_table = table.table("profiles")
-    if not 1 <= len(profiles_table.data) <= 50:
-        raise ConfigError("profiles", "profiles: must hold 1 to 50 profiles")
-    profiles: dict[str, Profile] = {}
-    for name in profiles_table.data:
-        profile_table = profiles_table.table(name)
-        profiles[name] = _profile(name, profile_table, actor, base)
-    return profiles
+def _validate_agents_defaults(
+    raw: dict[str, Any],
+    path: str,
+    actor: str,
+    base: Path,
+    *,
+    uses_token: bool,
+    env: Mapping[str, str],
+    warnings: list[str],
+    default_workdir: Path | None,
+    default_repos_dir: Path | None,
+) -> tuple[dict[str, Any], str | None, Profile | None, bool, bool]:
+    """Validate `[agents]`/`[defaults]` and build `"default"` profile if runnable."""
+    table = _Table(raw, path, env, warnings)
+    has_adapter = table.has("harness") or table.has("adapter")
+    has_command = table.has("command")
+    if has_adapter or has_command:
+        profile, has_exp_wd, has_exp_rd = _profile(
+            "default",
+            table,
+            actor,
+            base,
+            uses_token=uses_token,
+            require_reporter=False,
+            default_workdir=default_workdir,
+            default_repos_dir=default_repos_dir,
+        )
+        clean = {k: v for k, v in raw.items() if k in _ALL_PROFILE_KEYS}
+        return clean, profile.adapter, profile, has_exp_wd, has_exp_rd
+
+    # Partial defaults (no harness/adapter/command specified): validate present keys.
+    reporter_raw = table.string("reporter")
+    if reporter_raw is not None:
+        if not is_actor_name(reporter_raw):
+            key = table.key("reporter")
+            raise ConfigError(
+                key,
+                f"{key}: must be 1 to 100 characters on one line, without "
+                "outer whitespace or control characters",
+            )
+        if uses_token and reporter_raw == actor:
+            key = table.key("reporter")
+            raise ConfigError(key, f"{key}: must differ from actor")
+    reporter_token_file = table.path_value("reporter_token_file", base)
+    raw_reporter_ref = table.string("reporter_token_ref")
+    if reporter_token_file is not None and raw_reporter_ref is not None:
+        key = table.key("reporter_token_ref")
+        raise ConfigError(
+            key, f"{key}: cannot be set together with reporter_token_file"
+        )
+    _validate_secret_ref(table.key("reporter_token_ref"), raw_reporter_ref)
+    explicit_workdir = table.path_value("workdir", base)
+    table.number("timeout", 3600, 0.1, 604_800)
+    table.integer("max_parallel", 1, 1, 64)
+    table.integer("output_limit", 1_048_576, 1024, 1_073_741_824)
+    _default_eta_seconds(table)
+    _env(table)
+    _inherit_env(table)
+    table.boolean("yolo", False)
+    _single_line(table, "model")
+    table.choice("effort", PI_EFFORTS)
+    explicit_repos_dir = table.path_value("repos_dir", base)
+    _repos(table, base)
+    table.boolean("worktree", True)
+    _base_branch(table)
+    table.choice("cleanup_worktree", WORKTREE_CLEANUPS, default="on-done")
+    table.choice("permission_mode", PERMISSION_MODES)
+    _max_budget_usd(table)
+    _allowed_tools(table)
+    table.choice("mode", ANTIGRAVITY_MODES)
+    table.boolean("sandbox", False)
+    table.boolean("skip_permissions", False)
+    _agent(table)
+    _opencode_server_url(table)
+    _provider(table)
+    table.boolean("offline", False)
+    table.boolean("approve", False)
+    table.warn_unknown()
+    clean = {k: v for k, v in raw.items() if k in _ALL_PROFILE_KEYS}
+    return (
+        clean,
+        None,
+        None,
+        explicit_workdir is not None,
+        explicit_repos_dir is not None,
+    )
+
+
+def _incompatible_keys_for_adapter(adapter: str) -> frozenset[str]:
+    bad: set[str] = set()
+    if adapter not in _AGENT_ADAPTERS:
+        bad.update(_AGENT_ONLY_KEYS)
+    if adapter != "claude":
+        bad.update(_CLAUDE_ONLY_KEYS)
+    if adapter != "antigravity":
+        bad.update(_ANTIGRAVITY_ONLY_KEYS)
+    if adapter != "opencode":
+        bad.update(_OPENCODE_ONLY_KEYS)
+    if adapter != "pi":
+        bad.update(_PI_ONLY_KEYS)
+    if adapter not in _ALLOWED_TOOLS_ADAPTERS:
+        bad.add("allowed_tools")
+    if adapter not in _SKIP_PERMISSIONS_ADAPTERS:
+        bad.add("skip_permissions")
+    return frozenset(bad)
+
+
+def _merge_runner_dict(
+    agent_clean: Mapping[str, Any],
+    agents_adapter: str | None,
+    runner_raw: Mapping[str, Any],
+    runner_path: str,
+    *,
+    is_outside_text_runner: bool = False,
+    org_brain: Path | None = None,
+) -> dict[str, Any]:
+    if (
+        "harness" in runner_raw
+        and runner_raw["harness"] is not None
+        and "adapter" in runner_raw
+        and runner_raw["adapter"] is not None
+    ):
+        key = key_path(runner_path, "adapter")
+        raise ConfigError(key, f"{key}: cannot be set together with harness")
+    runner_adapter: str | None = None
+    if isinstance(runner_raw.get("harness"), str):
+        raw_h = runner_raw["harness"]
+        runner_adapter = "antigravity" if raw_h == "agy" else raw_h
+    elif isinstance(runner_raw.get("adapter"), str):
+        runner_adapter = runner_raw["adapter"]
+    effective_adapter = (
+        runner_adapter if runner_adapter is not None else (agents_adapter or "command")
+    )
+    skip_inherited = _incompatible_keys_for_adapter(effective_adapter)
+
+    merged: dict[str, Any] = {}
+    for key, val in agent_clean.items():
+        if key in skip_inherited:
+            continue
+        if runner_adapter is not None and key in ("harness", "adapter"):
+            continue
+        if (
+            key == "command"
+            and runner_adapter is not None
+            and runner_adapter != agents_adapter
+        ):
+            continue
+        if key == "effort" and effective_adapter != "pi" and val in ("off", "minimal"):
+            continue
+        if key == "reporter_token_file" and "reporter_token_ref" in runner_raw:
+            continue
+        if key == "reporter_token_ref" and "reporter_token_file" in runner_raw:
+            continue
+        merged[key] = dict(val) if isinstance(val, dict) else val
+
+    if is_outside_text_runner:
+        merged["yolo"] = False
+        if effective_adapter in _SKIP_PERMISSIONS_ADAPTERS:
+            merged["skip_permissions"] = False
+        else:
+            merged.pop("skip_permissions", None)
+        if effective_adapter == "pi":
+            merged["approve"] = False
+        else:
+            merged.pop("approve", None)
+        if effective_adapter in _AGENT_ADAPTERS:
+            merged["worktree"] = False
+        else:
+            merged.pop("worktree", None)
+        merged.pop("repos_dir", None)
+        merged.pop("repos", None)
+        if org_brain is not None:
+            merged["workdir"] = str(org_brain)
+        if effective_adapter == "claude":
+            merged["permission_mode"] = "dontAsk"
+            merged["allowed_tools"] = list(OUTSIDE_TEXT_CLAUDE_TOOLS)
+        elif effective_adapter == "pi":
+            merged["allowed_tools"] = list(OUTSIDE_TEXT_PI_TOOLS)
+        else:
+            merged.pop("permission_mode", None)
+            merged.pop("allowed_tools", None)
+
+    for key, val in runner_raw.items():
+        if (
+            key in ("env", "repos")
+            and isinstance(merged.get(key), dict)
+            and isinstance(val, dict)
+        ):
+            merged[key] = {**merged[key], **val}
+        else:
+            merged[key] = val
+    return merged
+
+
+def _synthesize_outside_text_profile(
+    base_profile: Profile,
+    actor: str,
+    *,
+    uses_token: bool,
+    org_brain: Path | None,
+) -> Profile:
+    adapter = base_profile.adapter
+    if adapter == "claude":
+        permission_mode: str | None = "dontAsk"
+        allowed_tools: tuple[str, ...] = OUTSIDE_TEXT_CLAUDE_TOOLS
+        enforces = True
+    elif adapter == "pi":
+        permission_mode = None
+        allowed_tools = OUTSIDE_TEXT_PI_TOOLS
+        enforces = True
+    else:
+        permission_mode = None
+        allowed_tools = ()
+        enforces = False
+
+    if uses_token:
+        has_reporter_tok = (
+            base_profile.reporter_token_file is not None
+            or base_profile.reporter_token_ref is not None
+        )
+        if has_reporter_tok:
+            reporter = base_profile.reporter
+            reporter_token_file = base_profile.reporter_token_file
+            reporter_token_ref = base_profile.reporter_token_ref
+        else:
+            reporter = _default_reporter_name("outside-text", actor, uses_token=True)
+            reporter_token_file = None
+            reporter_token_ref = None
+    else:
+        reporter = base_profile.reporter
+        reporter_token_file = None
+        reporter_token_ref = None
+
+    return Profile(
+        name="outside-text",
+        command=base_profile.command,
+        reporter=reporter,
+        reporter_token_file=reporter_token_file,
+        reporter_token_ref=reporter_token_ref,
+        workdir=org_brain if org_brain is not None else base_profile.workdir,
+        timeout=base_profile.timeout,
+        max_parallel=base_profile.max_parallel,
+        output_limit=base_profile.output_limit,
+        env=dict(base_profile.env),
+        inherit_env=base_profile.inherit_env,
+        adapter=adapter,
+        model=base_profile.model,
+        effort=base_profile.effort,
+        permission_mode=permission_mode,
+        allowed_tools=allowed_tools,
+        max_budget_usd=base_profile.max_budget_usd,
+        repos_dir=None,
+        repos={},
+        worktree=False,
+        base_branch=None,
+        cleanup_worktree="on-done",
+        mode=base_profile.mode,
+        sandbox=base_profile.sandbox,
+        skip_permissions=False,
+        agent=base_profile.agent,
+        server_url=base_profile.server_url,
+        provider=base_profile.provider,
+        offline=base_profile.offline,
+        approve=False,
+        default_eta_seconds=base_profile.default_eta_seconds,
+        yolo=False,
+        enforces_outside_text=enforces,
+    )
 
 
 def _skills_dirs(table: _Table, base: Path) -> tuple[tuple[Path, ...], bool]:
@@ -915,25 +1378,51 @@ def _skills_dirs(table: _Table, base: Path) -> tuple[tuple[Path, ...], bool]:
     return (skills_dir,), False
 
 
-def _check_folders(settings: Settings, *, used_skills_dirs: bool = False) -> None:
+def _check_folders(
+    settings: Settings,
+    *,
+    used_skills_dirs: bool = False,
+    explicit_workdirs: set[str] | None = None,
+    explicit_repos_dirs: set[str] | None = None,
+    key_prefixes: Mapping[str, str] | None = None,
+) -> None:
     for index, directory in enumerate(settings.skills_dirs):
         if not directory.is_dir():
             key = key_path("skills_dirs", index) if used_skills_dirs else "skills_dir"
             raise ConfigError(key, f"{key}: {directory} is not an existing folder")
     for profile in settings.profiles.values():
-        if profile.workdir is not None and not profile.workdir.is_dir():
-            key = f"profiles.{profile.name}.workdir"
+        prefix = (key_prefixes or {}).get(profile.name, "profiles")
+        check_wd = explicit_workdirs is None or profile.name in explicit_workdirs
+        if check_wd and profile.workdir is not None and not profile.workdir.is_dir():
+            key = (
+                f"{prefix}.workdir"
+                if prefix == "agents"
+                else f"{prefix}.{profile.name}.workdir"
+            )
             raise ConfigError(
                 key, f"{key}: {profile.workdir} is not an existing folder"
             )
-        if profile.repos_dir is not None and not profile.repos_dir.is_dir():
-            key = f"profiles.{profile.name}.repos_dir"
+        check_rd = explicit_repos_dirs is None or profile.name in explicit_repos_dirs
+        if (
+            check_rd
+            and profile.repos_dir is not None
+            and not profile.repos_dir.is_dir()
+        ):
+            key = (
+                f"{prefix}.repos_dir"
+                if prefix == "agents"
+                else f"{prefix}.{profile.name}.repos_dir"
+            )
             raise ConfigError(
                 key, f"{key}: {profile.repos_dir} is not an existing folder"
             )
         for repo_name, repo_path in profile.repos.items():
             if not repo_path.is_dir():
-                key = f"profiles.{profile.name}.repos.{repo_name}"
+                key = (
+                    f"{prefix}.repos.{repo_name}"
+                    if prefix == "agents"
+                    else f"{prefix}.{profile.name}.repos.{repo_name}"
+                )
                 raise ConfigError(key, f"{key}: {repo_path} is not an existing folder")
 
 
@@ -972,9 +1461,11 @@ def _read_shared_config(path: Path) -> dict[str, Any] | None:
 
 
 def has_dispatcher_table(path: Path) -> bool:
-    """Whether `path` is a readable TOML file with a `[dispatcher]` table."""
+    """Whether `path` is a readable TOML file for the dispatcher."""
     parsed = _read_shared_config(path)
-    return parsed is not None and isinstance(parsed.get("dispatcher"), dict)
+    if parsed is None:
+        return False
+    return any(isinstance(parsed.get(name), dict) for name in _DISPATCHER_CONFIG_TABLES)
 
 
 def _apply_default_server_url(data: dict[str, Any], default_url: Any) -> dict[str, Any]:
@@ -1015,12 +1506,36 @@ def _inherited_url_for_dedicated(config_file: Path, environ: Mapping[str, str]) 
     return None
 
 
+def _merge_shared_dicts(outer: Any, inner: Any, key_name: str) -> dict[str, Any] | None:
+    if outer is None and inner is None:
+        return None
+    if outer is not None and not isinstance(outer, dict):
+        raise ConfigError(key_name, f"{key_name}: must be a table")
+    if inner is not None and not isinstance(inner, dict):
+        raise ConfigError(
+            f"dispatcher.{key_name}", f"dispatcher.{key_name}: must be a table"
+        )
+    merged: dict[str, Any] = {}
+    if isinstance(outer, dict):
+        merged.update(outer)
+    if isinstance(inner, dict):
+        merged.update(inner)
+    return merged
+
+
 def _prepare_dispatcher_data(
-    data: dict[str, Any], config_file: Path, environ: Mapping[str, str]
-) -> dict[str, Any]:
+    data: dict[str, Any],
+    config_file: Path,
+    environ: Mapping[str, str],
+    warnings: list[str],
+) -> tuple[dict[str, Any], bool, bool]:
+    """Normalize dispatcher data, returning `(data, is_shared, allow_shared_keys)`."""
     if "dispatcher" in data:
         dispatcher_section = data["dispatcher"]
         if isinstance(dispatcher_section, dict):
+            for top_key in data:
+                if top_key not in _SHARED_TOP_LEVEL_KEYS:
+                    warnings.append(f"{top_key}: unknown key")
             extracted = dict(dispatcher_section)
             inherited_url = _shared_url_from_mapping(data)
             if inherited_url is not None:
@@ -1032,16 +1547,52 @@ def _prepare_dispatcher_data(
                 and "skills_dirs" not in extracted
             ):
                 extracted["skills_dirs"] = data["skills"]
-            return extracted
+            for shared_key in ("org_brain", "repos_dir", "default_runner"):
+                if shared_key in data and shared_key not in extracted:
+                    extracted[shared_key] = data[shared_key]
+            for table_key in ("agents", "defaults", "runners", "profiles"):
+                merged = _merge_shared_dicts(
+                    data.get(table_key), dispatcher_section.get(table_key), table_key
+                )
+                if merged is not None:
+                    extracted[table_key] = merged
+            return extracted, True, False
         if config_file.name == "config.toml":
             raise ConfigError("dispatcher", "dispatcher: must be a table")
 
-    server_val = data.get("server")
-    if server_val is None or (isinstance(server_val, dict) and "url" not in server_val):
-        inherited_url = _inherited_url_for_dedicated(config_file, environ)
+    is_shared_file = config_file.name == "config.toml"
+    if is_shared_file:
+        extracted = dict(data)
+        inherited_url = _shared_url_from_mapping(data)
         if inherited_url is not None:
-            return _apply_default_server_url(data, inherited_url)
-    return data
+            extracted = _apply_default_server_url(extracted, inherited_url)
+        if (
+            "skills" in data
+            and data["skills"] is not None
+            and "skills_dir" not in extracted
+            and "skills_dirs" not in extracted
+        ):
+            extracted["skills_dirs"] = data["skills"]
+        return extracted, True, True
+
+    prepared = dict(data)
+    if (
+        "skills" in prepared
+        and prepared["skills"] is not None
+        and "skills_dir" not in prepared
+        and "skills_dirs" not in prepared
+    ):
+        prepared["skills_dirs"] = prepared["skills"]
+    server_val = prepared.get("server")
+    if server_val is None or (isinstance(server_val, dict) and "url" not in server_val):
+        top_url = _shared_url_from_mapping(prepared)
+        if top_url is not None:
+            prepared = _apply_default_server_url(prepared, top_url)
+        else:
+            inherited_url = _inherited_url_for_dedicated(config_file, environ)
+            if inherited_url is not None:
+                prepared = _apply_default_server_url(prepared, inherited_url)
+    return prepared, False, False
 
 
 def _read_tokens(
@@ -1128,21 +1679,206 @@ def load_config(
     """Read and validate the configuration file; raise `ConfigError` on any error."""
     environ = os.environ if env is None else env
     config_file = Path(os.path.abspath(path))
-    raw_data = _parse_file(config_file)
+    raw_data, file_mode = _parse_file(config_file)
     _scan_for_tokens(raw_data, "")
-    data = _prepare_dispatcher_data(raw_data, config_file, environ)
+    uses_token = _config_uses_tokens(raw_data)
+    if uses_token and (file_mode & _SHARED_BITS):
+        raise ConfigError(
+            None,
+            f"the configuration file: {config_file} may be read or written by group "
+            "or others; allow only its owner (chmod 600)",
+        )
+    warnings: list[str] = []
+    data, is_shared_file, allow_shared_server_keys = _prepare_dispatcher_data(
+        raw_data, config_file, environ, warnings
+    )
     base = config_file.parent
-    top = _Table(data, "", environ)
-    actor = _actor(top, "actor")
+    top = _Table(data, "", environ, warnings)
+    has_shared_sections = is_shared_file or any(
+        top.has(name) for name in ("agents", "defaults", "runners")
+    )
+    actor = _actor(top, "actor", default="dispatcher" if has_shared_sections else None)
     boards = _boards(top)
-    state_dir = top.path_value("state_dir", base, "state")
+    default_state_dir = (
+        DEFAULT_SHARED_STATE_DIR if config_file.name == "config.toml" else "state"
+    )
+    state_dir = top.path_value("state_dir", base, default_state_dir)
     skills_dirs, used_skills_dirs = _skills_dirs(top, base)
     max_runs = top.integer("max_runs", 4, 1, 64)
     log_file = top.path_value("log_file", base)
-    server = _server(top.table("server"), base)
+    org_brain = top.path_value("org_brain", base)
+    top_repos_dir = top.path_value("repos_dir", base)
+    explicit_default_runner = _single_line(top, "default_runner")
+    server = _server(
+        top.table("server"), base, allow_shared_keys=allow_shared_server_keys
+    )
     timing = _timing(top.table("timing"))
-    profiles = _profiles(top, actor, base)
-    top.refuse_unknown()
+
+    # Parse [agents] / [defaults], [runners.*], and [profiles.*].
+    has_agents = top.has("agents")
+    has_defaults = top.has("defaults")
+    if has_agents and has_defaults:
+        top.get("agents")
+        top.get("defaults")
+        raise ConfigError("agents", "agents: cannot be set together with defaults")
+    agents_section_name = "defaults" if has_defaults else "agents"
+    has_agents_table = has_agents or has_defaults
+    agent_clean: dict[str, Any] = {}
+    agents_adapter: str | None = None
+    synthesized_default: Profile | None = None
+    agents_exp_wd = False
+    agents_exp_rd = False
+    if has_agents_table:
+        agents_raw = top.get(agents_section_name)
+        if not isinstance(agents_raw, dict):
+            raise ConfigError(
+                agents_section_name, f"{agents_section_name}: must be a table"
+            )
+        (
+            agent_clean,
+            agents_adapter,
+            synthesized_default,
+            agents_exp_wd,
+            agents_exp_rd,
+        ) = _validate_agents_defaults(
+            agents_raw,
+            agents_section_name,
+            actor,
+            base,
+            uses_token=uses_token,
+            env=environ,
+            warnings=warnings,
+            default_workdir=org_brain,
+            default_repos_dir=top_repos_dir,
+        )
+
+    profiles: dict[str, Profile] = {}
+    explicit_workdirs: set[str] = set()
+    explicit_repos_dirs: set[str] = set()
+    key_prefixes: dict[str, str] = {}
+    user_profile_count = 0
+
+    if top.has("profiles"):
+        profiles_table = top.table("profiles")
+        if not 1 <= len(profiles_table.data) <= 50:
+            raise ConfigError("profiles", "profiles: must hold 1 to 50 profiles")
+        user_profile_count += len(profiles_table.data)
+        for name in profiles_table.data:
+            profile_table = profiles_table.table(name)
+            prof, has_wd, has_rd = _profile(
+                name,
+                profile_table,
+                actor,
+                base,
+                uses_token=uses_token,
+                require_reporter=True,
+                default_workdir=org_brain if is_shared_file else None,
+                default_repos_dir=top_repos_dir if is_shared_file else None,
+            )
+            profiles[name] = prof
+            key_prefixes[name] = "profiles"
+            if has_wd:
+                explicit_workdirs.add(name)
+            if has_rd:
+                explicit_repos_dirs.add(name)
+
+    if top.has("runners"):
+        runners_table = top.table("runners")
+        if len(runners_table.data) + user_profile_count > 50:
+            raise ConfigError("runners", "runners: too many profiles (max 50)")
+        for name in runners_table.data:
+            if name in profiles:
+                raise ConfigError(
+                    f"runners.{name}",
+                    f"runners.{name}: duplicate profile {name!r}",
+                )
+            runner_raw = runners_table.get(name)
+            if not isinstance(runner_raw, dict):
+                raise ConfigError(f"runners.{name}", f"runners.{name}: must be a table")
+            merged = _merge_runner_dict(
+                agent_clean,
+                agents_adapter,
+                runner_raw,
+                f"runners.{name}",
+                is_outside_text_runner=(name == "outside-text"),
+                org_brain=org_brain,
+            )
+            runner_table = _Table(merged, f"runners.{name}", environ, warnings)
+            prof, has_wd, has_rd = _profile(
+                name,
+                runner_table,
+                actor,
+                base,
+                uses_token=uses_token,
+                require_reporter=False,
+                default_workdir=org_brain if is_shared_file else None,
+                default_repos_dir=top_repos_dir if is_shared_file else None,
+            )
+            profiles[name] = prof
+            key_prefixes[name] = "runners"
+            if has_wd or ("workdir" not in runner_raw and agents_exp_wd):
+                explicit_workdirs.add(name)
+            if has_rd or ("repos_dir" not in runner_raw and agents_exp_rd):
+                explicit_repos_dirs.add(name)
+            user_profile_count += 1
+
+    if synthesized_default is not None and "default" not in profiles:
+        profiles["default"] = synthesized_default
+        key_prefixes["default"] = agents_section_name
+        if agents_exp_wd:
+            explicit_workdirs.add("default")
+        if agents_exp_rd:
+            explicit_repos_dirs.add("default")
+
+    if not profiles:
+        raise ConfigError("profiles", "profiles: must hold 1 to 50 profiles")
+
+    if explicit_default_runner is not None:
+        if not is_profile_name(explicit_default_runner):
+            raise ConfigError(
+                "default_runner",
+                "default_runner: must be 1 to 100 characters on one line",
+            )
+        if explicit_default_runner not in profiles:
+            raise ConfigError(
+                "default_runner",
+                f"default_runner: unknown profile {explicit_default_runner!r}",
+            )
+        default_runner: str | None = explicit_default_runner
+    elif (has_agents_table or top.has("runners")) and "default" in profiles:
+        default_runner = "default"
+    else:
+        default_runner = None
+
+    if (
+        has_agents_table or default_runner is not None
+    ) and "outside-text" not in profiles:
+        base_name = default_runner if default_runner is not None else "default"
+        base_profile = profiles.get(base_name) or next(iter(profiles.values()))
+        profiles["outside-text"] = _synthesize_outside_text_profile(
+            base_profile,
+            actor,
+            uses_token=uses_token,
+            org_brain=org_brain,
+        )
+        key_prefixes["outside-text"] = agents_section_name
+
+    if is_shared_file:
+        top.mark_read(
+            "url",
+            "skills",
+            "client",
+            "inlets",
+            "kaban",
+            "amy",
+            "workflows",
+            "backup",
+            "backups",
+            "dispatcher",
+        )
+    else:
+        top.mark_read("skills", "url")
+    top.warn_unknown()
     assert state_dir is not None
     settings = Settings(
         config_file=config_file,
@@ -1155,8 +1891,17 @@ def load_config(
         server=server,
         timing=timing,
         profiles=profiles,
+        default_runner=default_runner,
+        org_brain=org_brain,
+        warnings=tuple(warnings),
     )
-    _check_folders(settings, used_skills_dirs=used_skills_dirs)
+    _check_folders(
+        settings,
+        used_skills_dirs=used_skills_dirs,
+        explicit_workdirs=explicit_workdirs,
+        explicit_repos_dirs=explicit_repos_dirs,
+        key_prefixes=key_prefixes,
+    )
     secrets = _read_tokens(settings, env=environ)
     return settings, secrets
 
@@ -1193,6 +1938,8 @@ def _profile_json(profile: Profile) -> dict[str, Any]:
     }
     if profile.reporter_token_ref is not None:
         data["reporter_token_ref"] = profile.reporter_token_ref
+    if profile.yolo:
+        data["yolo"] = True
     if profile.adapter == "claude":
         data.update(
             {
@@ -1269,7 +2016,7 @@ def settings_json(settings: Settings) -> dict[str, Any]:
     }
     if settings.server.token_ref is not None:
         server_json["token_ref"] = settings.server.token_ref
-    return {
+    out: dict[str, Any] = {
         "actor": settings.actor,
         "boards": None if settings.boards is None else list(settings.boards),
         "state_dir": str(settings.state_dir),
@@ -1283,3 +2030,8 @@ def settings_json(settings: Settings) -> dict[str, Any]:
             name: _profile_json(profile) for name, profile in settings.profiles.items()
         },
     }
+    if settings.default_runner is not None:
+        out["default_runner"] = settings.default_runner
+    if settings.org_brain is not None:
+        out["org_brain"] = str(settings.org_brain)
+    return out

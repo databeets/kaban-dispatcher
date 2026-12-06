@@ -102,6 +102,34 @@ def _safe_under(repos_dir: Path, relative: str) -> Path | None:
     return None
 
 
+def _find_repo_one_level_deeper(repos_dir: Path, repo: str, leaf: str) -> Path | None:
+    if not repos_dir.is_dir():
+        return None
+    base = repos_dir.resolve()
+    matches: list[Path] = []
+    seen_resolved: set[Path] = set()
+    try:
+        children = sorted(repos_dir.iterdir(), key=lambda p: p.name)
+    except OSError:
+        return None
+    for child in children:
+        if not child.is_dir():
+            continue
+        resolved_child = child.resolve()
+        if resolved_child == base or not resolved_child.is_relative_to(base):
+            continue
+        found = _safe_under(repos_dir, f"{child.name}/{leaf}")
+        if found is not None and found not in seen_resolved:
+            seen_resolved.add(found)
+            matches.append(found)
+    if len(matches) == 1:
+        return matches[0]
+    if len(matches) > 1:
+        candidates = ", ".join(str(match) for match in matches)
+        raise StartFailed(f"ambiguous card repo {repo!r}: matches {candidates}")
+    return None
+
+
 def resolve_repo(profile: Profile, card_json: Mapping[str, Any]) -> Path | None:
     """Resolve the local git repository for a card, rejecting path traversal."""
     raw_repo = card_json.get("repo")
@@ -117,11 +145,14 @@ def resolve_repo(profile: Profile, card_json: Mapping[str, Any]) -> Path | None:
             found = _safe_under(profile.repos_dir, repo)
             if found is not None:
                 return found
+            leaf = PurePosixPath(repo).name
             if "/" in repo:
-                leaf = PurePosixPath(repo).name
                 found = _safe_under(profile.repos_dir, leaf)
                 if found is not None:
                     return found
+            found = _find_repo_one_level_deeper(profile.repos_dir, repo, leaf)
+            if found is not None:
+                return found
     if profile.workdir is not None and (profile.workdir / ".git").exists():
         return profile.workdir.resolve()
     return None

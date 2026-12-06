@@ -6,6 +6,7 @@ import json
 import os
 import stat
 import sys
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -407,6 +408,17 @@ def test_build_argv_flags_and_folded_prompt(tmp_path: Path) -> None:
     # command_env preserves HOME for agy runtime config under ~/.gemini/antigravity-cli.
     env = command_env({"PATH": "/usr/bin", "HOME": "/example/home"}, ctx_min)
     assert env["HOME"] == "/example/home"
+
+    # yolo passes --dangerously-skip-permissions (without duplicating it).
+    min_prof = settings.profiles["minimal"]
+    ctx_yolo = context(run_dir, profile=replace(min_prof, yolo=True))
+    argv_yolo = build_argv(ctx_yolo, settings.config_dir, None, tmp_path)
+    assert argv_yolo.count("--dangerously-skip-permissions") == 1
+
+    full_prof = settings.profiles["a"]
+    ctx_both = context(run_dir, profile=replace(full_prof, yolo=True))
+    argv_both = build_argv(ctx_both, settings.config_dir, None, tmp_path)
+    assert argv_both.count("--dangerously-skip-permissions") == 1
 
 
 # -- JSON parsing & sanitization ----------------------------------------------

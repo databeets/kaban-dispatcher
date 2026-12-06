@@ -465,6 +465,18 @@ class HeldRun:
         self, card_json: dict[str, Any], run_dir: Any
     ) -> OutcomeReport | None:
         services = self.services
+        if not self.profile.enforces_outside_text:
+            question = (
+                f"Card contains outside text and harness '{self.profile.adapter}' "
+                "cannot enforce the tight outside-text tool allowlist; "
+                "review or configure Claude/Pi."
+            )
+            return OutcomeReport(
+                state="needs-input",
+                reason="outside-text-unenforced",
+                note=f"{NOTE_PREFIX}{question}",
+                question=question,
+            )
         ctx = RunContext(
             board=self.board,
             card=self.card,

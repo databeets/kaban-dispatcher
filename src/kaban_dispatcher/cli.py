@@ -47,8 +47,8 @@ Options:
                    ~/.config/databeets/dispatcher.toml (or
                    $XDG_CONFIG_HOME/databeets/dispatcher.toml) if it exists,
                    else ~/.config/databeets/config.toml (or $XDG_CONFIG_HOME)
-                   if it exists with a [dispatcher] table, else
-                   {DEFAULT_CONFIG_FILE} in the working directory.
+                   if it exists with [dispatcher], [agents], [runners], or
+                   [profiles], else {DEFAULT_CONFIG_FILE} in the working directory.
   --check          check the configuration and what the server shows, change
                    nothing, and exit
   --help           show this text and exit
@@ -210,6 +210,9 @@ def run(argv: list[str]) -> int:
         pid=os.getpid(),
         settings=settings_json(settings),
     )
+    for warning in settings.warnings:
+        key = warning.split(":", 1)[0] if ":" in warning else None
+        log.emit("config.unknown_key", warning, key=key)
     try:
         status = asyncio.run(_main(settings, secrets, log, adapter, args.check))
     except Exception as error:  # the top-level handler

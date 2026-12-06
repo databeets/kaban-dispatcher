@@ -88,6 +88,23 @@ def test_parse_card_type() -> None:
     assert parse_card({**base, "type": 123}).type is None
 
 
+def test_parse_card_source() -> None:
+    base = {
+        "id": "task-0001",
+        "board": "build",
+        "lane": "work",
+        "lane_revision": 1,
+        "depends_on": [],
+        "run": None,
+    }
+    assert parse_card(base).source is None
+    assert parse_card({**base, "source": None}).source is None
+    assert parse_card({**base, "source": 42}).source is None
+    assert parse_card({**base, "source": "slack://team/C123/p456"}).source == (
+        "slack://team/C123/p456"
+    )
+
+
 def test_parse_workflow_skills_by_type_variants() -> None:
     empty_wf = parse_workflow(
         full_workflow(workflow_w(lane_work={"skills_by_type": None}))

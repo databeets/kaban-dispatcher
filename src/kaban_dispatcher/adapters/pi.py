@@ -364,7 +364,7 @@ def build_argv(
         argv.extend(["--tools", ",".join(profile.allowed_tools)])
     if profile.offline:
         argv.append("--offline")
-    if profile.approve:
+    if profile.approve or profile.yolo:
         argv.append("--approve")
     argv.extend(
         [

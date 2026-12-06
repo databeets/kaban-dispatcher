@@ -60,7 +60,7 @@ _MAX_CONCURRENT_CLAIMS = 16
 _MAX_CONCURRENT_ETA_PUSHES = 8
 _RUNNING_ETA_SHIFT_S = 30.0
 _QUEUED_ETA_SHIFT_S = 60.0
-_RECHECK_FIELDS = frozenset({"depends_on", "lane_revision", "type"})
+_RECHECK_FIELDS = frozenset({"depends_on", "lane_revision", "type", "source"})
 
 _ELAPSED_PAREN = re.compile(r"\s*\([^()]*elapsed\)$")
 _ELAPSED_DOT = re.compile(r"\s*·\s*[^·]*elapsed$")
@@ -349,7 +349,15 @@ class Dispatcher:
                 return
         if workflow.lane_kind(lane) == "done":
             self.request_sweep("done-lane", {board})
-        if served_lane(workflow, lane, self.s.settings.profiles) is not None:
+        if (
+            served_lane(
+                workflow,
+                lane,
+                self.s.settings.profiles,
+                default_runner=self.s.settings.default_runner,
+            )
+            is not None
+        ):
             await self._check_card(board, card)
         else:
             self._monitor_wake.set()
@@ -743,6 +751,7 @@ class Dispatcher:
             caught_up=self.caught_up,
             given_up=self.given_up,
             stopping=self.s.stop.stopping,
+            default_runner=self.s.settings.default_runner,
         )
 
     def _slots(self) -> Slots:
@@ -1328,6 +1337,7 @@ class Dispatcher:
                         profiles,
                         self._eta_history,
                         other_running=other_running,
+                        default_runner=self.s.settings.default_runner,
                     )
                     for cid, est in queued_estimates.items():
                         if cid in board_estimates:

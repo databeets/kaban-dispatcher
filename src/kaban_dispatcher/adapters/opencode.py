@@ -311,7 +311,7 @@ def build_argv(
     else:
         argv.append("--standalone")
     argv.extend(["--archived", "--format", "json"])
-    if profile.skip_permissions:
+    if profile.skip_permissions or profile.yolo:
         argv.append("--auto")
     if profile.agent is not None:
         argv.extend(["--agent", profile.agent])

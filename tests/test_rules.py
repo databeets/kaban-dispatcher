@@ -160,9 +160,22 @@ def test_unsafe_skill_names() -> None:
         assert not safe_skill_name(name), name
 
 
-def test_lane_without_a_skill_is_claimed() -> None:
-    (action,) = plan([card(1)], workflow(lane_work={"skill": None}))
-    assert isinstance(action, Claim) and action.skill == b""
+def test_lane_without_a_skill_defaults_to_slug() -> None:
+    (missing,) = plan([card(1)], workflow(lane_work={"skill": None}))
+    assert isinstance(missing, Skip)
+    assert (missing.reason, missing.skill_name, missing.runner) == (
+        "skill-missing",
+        "work",
+        "stand-in",
+    )
+
+    (claimed,) = plan(
+        [card(1)],
+        workflow(lane_work={"skill": None}),
+        skills=lambda name: b"Work skill.\n" if name == "work" else None,
+    )
+    assert isinstance(claimed, Claim)
+    assert (claimed.skill_name, claimed.skill) == ("work", b"Work skill.\n")
 
 
 def test_no_slot() -> None:
@@ -359,3 +372,114 @@ def test_plan_board_per_resolved_runner_slot_accounting_and_skip_details() -> No
         "amy-slack-intake",
         "amy-worker",
     )
+
+
+def test_default_runner_fallback_in_served_lane_resolve_and_plan() -> None:
+    wf = workflow(
+        lane_work={"skill": None, "runner": None},
+        lane_other={"skill": "do-work", "runner": "unconfigured"},
+    )
+    profiles = ("default", "outside-text")
+    assert served_lane(wf, "work", profiles, default_runner="default") is not None
+    assert served_lane(wf, "other", profiles, default_runner="default") is not None
+    assert served_lane(wf, "work", profiles, default_runner=None) is None
+
+    assert resolve_card_target(
+        wf.lanes["work"], None, profiles, default_runner="default"
+    ) == ("work", "default")
+    assert resolve_card_target(
+        wf.lanes["other"], None, profiles, default_runner="default"
+    ) == ("do-work", "default")
+
+    actions = plan_board(
+        "build",
+        wf,
+        [card(1, lane="work"), card(2, lane="other")],
+        view(profiles=profiles, default_runner="default"),
+        Slots(4, {"default": 2, "outside-text": 2}),
+        lambda name: b"ok" if name in ("work", "do-work") else None,
+    )
+    assert len(actions) == 2
+    assert all(isinstance(a, Claim) for a in actions)
+    assert [(a.skill_name, a.runner) for a in actions if isinstance(a, Claim)] == [
+        ("work", "default"),
+        ("do-work", "default"),
+    ]
+
+
+def test_is_outside_text_classification_and_routing() -> None:
+    from kaban_dispatcher.rules import is_outside_text
+
+    def make_card(card_type: str | None = None, source: str | None = None) -> Card:
+        return Card(
+            id="task-0001",
+            board="build",
+            lane="work",
+            lane_revision=2,
+            depends_on=(),
+            run=None,
+            ai_budget_usd=None,
+            type=card_type,
+            source=source,
+        )
+
+    assert not is_outside_text(make_card())
+    assert not is_outside_text(
+        make_card(card_type="duty:morning", source="https://calendar.google.com/event")
+    )
+    assert not is_outside_text(
+        make_card(card_type="duty:weekly", source="slack://C123/p1")
+    )
+
+    for ctype, src in (
+        ("slack-amy", None),
+        ("slack-thread", None),
+        ("inbox:email", None),
+        ("inbox:email:work", None),
+        (None, "SLACK://C123/p1"),
+        (None, "email://msg-1"),
+        (None, "mailto:someone@example.com"),
+        (None, "https://github.com/org/repo/issues/1"),
+        (None, "HTTPS://CALENDAR.google.com/cal/1"),
+        (None, "https://acme.slack.com/archives/C123/p456"),
+        (None, "https://slack.com/archives/C123/p456"),
+    ):
+        assert is_outside_text(make_card(ctype, src)), (ctype, src)
+
+    # Outside-text routes to outside-text even if lane specifies a custom runner.
+    wf = workflow(
+        lane_work={
+            "skill": "amy-process",
+            "runner": "amy-worker",
+            "skills_by_type": {
+                "slack-amy": "amy-slack-intake",
+                "duty:*": "amy-ritual",
+            },
+        }
+    )
+    profiles = ("amy-worker", "default", "outside-text")
+    slack_card = make_card("slack-amy", "slack://C123/p1")
+    duty_card = make_card("duty:morning", "https://calendar.google.com/event")
+    gh_card = make_card(None, "https://github.com/org/repo/pull/5")
+
+    assert resolve_card_target(
+        wf.lanes["work"],
+        slack_card.type,
+        profiles,
+        default_runner="default",
+        card=slack_card,
+    ) == ("amy-slack-intake", "outside-text")
+    assert resolve_card_target(
+        wf.lanes["work"],
+        duty_card.type,
+        profiles,
+        default_runner="default",
+        card=duty_card,
+    ) == ("amy-ritual", "amy-worker")
+    assert resolve_card_target(
+        wf.lanes["work"],
+        gh_card.type,
+        profiles,
+        default_runner="default",
+        card=gh_card,
+    ) == ("amy-process", "outside-text")

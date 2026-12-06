@@ -282,6 +282,7 @@ def estimate_board_cards(
     history: EtaHistory,
     *,
     other_running: Sequence[tuple[str, float]] = (),
+    default_runner: str | None = None,
 ) -> dict[str, EtaEstimate]:
     """Simulate slot allocation for queued and blocked cards in served agent lanes.
 
@@ -310,7 +311,13 @@ def estimate_board_cards(
         lane = workflow.lanes.get(card.lane)
         if lane is None:
             continue
-        target = resolve_card_target(lane, card.type, profiles)
+        target = resolve_card_target(
+            lane,
+            card.type,
+            profiles,
+            default_runner=default_runner,
+            card=card,
+        )
         if target is None:
             continue
         _skill_name, runner = target

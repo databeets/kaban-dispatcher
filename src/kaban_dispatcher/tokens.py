@@ -215,12 +215,8 @@ def resolve_secret_ref(
     return value
 
 
-def read_private_file(path: Path, limit: int) -> bytes:
-    """Read at most `limit` bytes of a private regular file.
-
-    The checks are made on the file that was opened, and the bytes are read from
-    that same open file, so the file checked is the file read.
-    """
+def read_regular_file(path: Path, limit: int) -> tuple[bytes, int]:
+    """Read at most `limit` bytes of a regular file and return `(bytes, st_mode)`."""
     try:
         fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
     except OSError as error:
@@ -230,12 +226,6 @@ def read_private_file(path: Path, limit: int) -> bytes:
         info = os.fstat(fd)
         if not stat.S_ISREG(info.st_mode):
             raise PrivateFileError("not-regular", f"{path} is not a regular file")
-        if info.st_mode & _SHARED_BITS:
-            raise PrivateFileError(
-                "shared",
-                f"{path} may be read or written by group or others; "
-                "allow only its owner (chmod 600)",
-            )
         chunks: list[bytes] = []
         size = 0
         while size <= limit:
@@ -244,12 +234,28 @@ def read_private_file(path: Path, limit: int) -> bytes:
                 break
             chunks.append(chunk)
             size += len(chunk)
-        return b"".join(chunks)
+        return b"".join(chunks), info.st_mode
     except OSError as error:
         reason = error.strerror or type(error).__name__
         raise PrivateFileError("unreadable", f"cannot read {path}: {reason}") from None
     finally:
         os.close(fd)
+
+
+def read_private_file(path: Path, limit: int) -> bytes:
+    """Read at most `limit` bytes of a private regular file.
+
+    The checks are made on the file that was opened, and the bytes are read from
+    that same open file, so the file checked is the file read.
+    """
+    data, mode = read_regular_file(path, limit)
+    if mode & _SHARED_BITS:
+        raise PrivateFileError(
+            "shared",
+            f"{path} may be read or written by group or others; "
+            "allow only its owner (chmod 600)",
+        )
+    return data
 
 
 def read_token_file(path: Path) -> str:

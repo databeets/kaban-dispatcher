@@ -206,11 +206,43 @@ class Card:
     repo: str | None = None
     change: str | None = None
     type: str | None = None
+    source: str | None = None
 
     @property
     def number(self) -> int:
         found = _CARD_NUMBER.fullmatch(self.id)
         return int(found.group(1)) if found else 0
+
+
+def is_outside_text_parts(card_type: str | None, source: str | None) -> bool:
+    """Whether a card's type or source marks it as untrusted outside text."""
+    if card_type is not None:
+        if card_type.startswith("duty:"):
+            return False
+        if card_type == "slack-amy" or card_type.startswith(("slack-", "inbox:email")):
+            return True
+    if source is not None:
+        src = source.strip().lower()
+        if (
+            src.startswith(
+                (
+                    "slack://",
+                    "email://",
+                    "mailto:",
+                    "https://github.com/",
+                    "https://calendar.",
+                )
+            )
+            or ".slack.com/" in src
+            or "slack.com/archives/" in src
+        ):
+            return True
+    return False
+
+
+def is_outside_text(card: Card) -> bool:
+    """Whether `card` comes from an outside-text source and needs tight tools."""
+    return is_outside_text_parts(card.type, card.source)
 
 
 def parse_card(value: Any) -> Card:
@@ -235,6 +267,9 @@ def parse_card(value: Any) -> Card:
     card_type = data.get("type")
     if not isinstance(card_type, str):
         card_type = None
+    source = data.get("source")
+    if not isinstance(source, str):
+        source = None
     return Card(
         id=_string(data, "id", "card"),
         board=_string(data, "board", "card"),
@@ -246,6 +281,7 @@ def parse_card(value: Any) -> Card:
         repo=repo,
         change=change,
         type=card_type,
+        source=source,
     )
 
 

@@ -110,6 +110,36 @@ def test_resolve_repo_rejects_symlink_escape(tmp_path: Path) -> None:
         resolve_repo(profile, {"repo": "escape"})
 
 
+def test_resolve_repo_one_level_deeper_single_ambiguous_and_escape(
+    tmp_path: Path,
+) -> None:
+    repos_dir = tmp_path / "repos"
+    databeets_repo = init_repo(repos_dir / "databeets" / "kaban")
+    # Plain directory with same leaf name (no .git) does not create ambiguity.
+    (repos_dir / "notes" / "kaban").mkdir(parents=True)
+    # Out-of-tree symlinked org directory is skipped safely.
+    outside_org = tmp_path / "outside-org"
+    init_repo(outside_org / "kaban")
+    (repos_dir / "escape-org").symlink_to(outside_org)
+
+    profile = make_profile(repos_dir=repos_dir)
+    assert resolve_repo(profile, {"repo": "kaban"}) == databeets_repo.resolve()
+    assert resolve_repo(profile, {"repo": "other/kaban"}) == databeets_repo.resolve()
+
+    # Ambiguous matches across two subdirectories raise StartFailed naming both.
+    second_repo = init_repo(repos_dir / "kachok" / "kaban")
+    with pytest.raises(StartFailed) as ambiguous:
+        resolve_repo(profile, {"repo": "kaban"})
+    assert str(databeets_repo.resolve()) in ambiguous.value.reason
+    assert str(second_repo.resolve()) in ambiguous.value.reason
+
+    # Symlink escape inside a valid child org dir is still rejected.
+    outside_repo = init_repo(tmp_path / "outside-secret")
+    (repos_dir / "databeets" / "secret").symlink_to(outside_repo)
+    with pytest.raises(StartFailed, match="escapes repos_dir"):
+        resolve_repo(profile, {"repo": "secret"})
+
+
 def test_create_worktree_writes_metadata_and_branch(tmp_path: Path) -> None:
     repo = init_repo(tmp_path / "repo")
     state_dir = tmp_path / "state"

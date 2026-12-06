@@ -110,13 +110,24 @@ def test_env_values_are_not_shown(build: FakeKaban, folder: Folder) -> None:
 def test_a_shared_configuration_file_is_refused(
     build: FakeKaban, folder: Folder
 ) -> None:
-    path = folder.config()
+    # Without tokens: non-0600 permissions are accepted and the dispatcher starts.
+    no_tok_path = folder.config()
+    no_tok_path.chmod(0o620)
+    ok_program = folder.run(name="notok")
+    ok_program.wait_line("sweep.finished")
+    ok_program.signal()
+    assert ok_program.wait(timeout=5) == 0
+
+    # With a token configured: non-0600 permissions are refused before requests.
+    requests_before = len(build.requests)
+    (folder.path / "d.token").write_text(make_token())
+    path = folder.config(server={"url": build.url, "token_file": "d.token"})
     path.chmod(0o620)
     program = folder.run()
     assert program.wait(timeout=5) == 3
     (line,) = program.lines()
     assert line["event"] == "config.invalid" and str(path) in line["message"]
-    assert build.requests == []
+    assert len(build.requests) == requests_before
 
 
 # -- 5. a claim given up -------------------------------------------------------

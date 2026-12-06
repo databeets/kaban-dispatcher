@@ -275,6 +275,8 @@ def build_argv(
         argv.extend(["--effort", profile.effort])
     if profile.permission_mode is not None:
         argv.extend(["--permission-mode", profile.permission_mode])
+    elif profile.yolo:
+        argv.append("--dangerously-skip-permissions")
     if profile.allowed_tools:
         argv.extend(["--allowedTools", ",".join(profile.allowed_tools)])
     budget = effective_budget_usd(ctx)

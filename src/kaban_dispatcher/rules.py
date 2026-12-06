@@ -4,7 +4,17 @@ import re
 from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass, field
 
-from kaban_dispatcher.model import Card, Lane, Workflow
+from kaban_dispatcher.model import (
+    Card,
+    Lane,
+    Workflow,
+    is_outside_text_parts,
+)
+from kaban_dispatcher.model import (
+    is_outside_text as is_outside_text,
+)
+
+OUTSIDE_TEXT_RUNNER = "outside-text"
 
 _SAFE_SKILL = re.compile(r"[A-Za-z0-9_][A-Za-z0-9._-]*")
 
@@ -32,26 +42,69 @@ def served_lane(
     profiles: Collection[str],
     *,
     card_type: str | None | _UnsetType = _UNSET,
+    default_runner: str | None = None,
+    card: Card | None = None,
 ) -> Lane | None:
     """The lane when served for `card_type`, or potentially served when omitted."""
     lane = workflow.lanes.get(slug)
     if lane is None or lane.kind != "agent":
         return None
+    if card is not None:
+        return (
+            lane
+            if resolve_card_target(
+                lane,
+                card.type,
+                profiles,
+                default_runner=default_runner,
+                card=card,
+            )
+            is not None
+            else None
+        )
     if isinstance(card_type, _UnsetType):
+        if default_runner is not None and default_runner in profiles:
+            return lane
         return lane if lane.possible_runners() & set(profiles) else None
-    _, runner = lane.resolve_skill_runner(card_type)
-    return lane if runner in profiles else None
+    return (
+        lane
+        if resolve_card_target(
+            lane,
+            card_type,
+            profiles,
+            default_runner=default_runner,
+        )
+        is not None
+        else None
+    )
 
 
 def resolve_card_target(
-    lane: Lane, card_type: str | None, profiles: Collection[str]
-) -> tuple[str | None, str] | None:
+    lane: Lane,
+    card_type: str | None,
+    profiles: Collection[str],
+    *,
+    default_runner: str | None = None,
+    card: Card | None = None,
+) -> tuple[str, str] | None:
     """Return `(skill_name, runner)` if `lane` serves `card_type` under `profiles`."""
     if lane.kind != "agent":
         return None
     skill_name, runner = lane.resolve_skill_runner(card_type)
+    if skill_name is None:
+        skill_name = lane.slug
     if runner is None or runner not in profiles:
-        return None
+        if default_runner is not None and default_runner in profiles:
+            runner = default_runner
+        else:
+            return None
+    outside = (
+        is_outside_text(card)
+        if card is not None
+        else is_outside_text_parts(card_type, None)
+    )
+    if outside and OUTSIDE_TEXT_RUNNER in profiles:
+        runner = OUTSIDE_TEXT_RUNNER
     return skill_name, runner
 
 
@@ -120,6 +173,7 @@ class View:
     caught_up: Collection[RunKey]
     stopping: bool
     given_up: Collection[VisitKey] = ()
+    default_runner: str | None = None
 
 
 def plan_board(
@@ -141,7 +195,14 @@ def plan_board(
     for card in sorted(cards, key=lambda card: card.number):
         if only is not None and card.id != only:
             continue
-        lane = served_lane(workflow, card.lane, view.profiles, card_type=card.type)
+        lane = served_lane(
+            workflow,
+            card.lane,
+            view.profiles,
+            card_type=card.type,
+            default_runner=view.default_runner,
+            card=card,
+        )
         if lane is None:
             continue
         action = decide(
@@ -165,7 +226,13 @@ def decide(
     skill_lookup: SkillLookup,
 ) -> Action | None:
     """The steps of design decision 5 for one card in a served lane."""
-    target = resolve_card_target(lane, card.type, view.profiles)
+    target = resolve_card_target(
+        lane,
+        card.type,
+        view.profiles,
+        default_runner=view.default_runner,
+        card=card,
+    )
     if target is None:
         return None
     skill_name, runner = target
