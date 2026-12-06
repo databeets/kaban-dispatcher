@@ -5,6 +5,9 @@ import pytest
 from kaban_dispatcher.api import KabanApi
 from kaban_dispatcher.errors import Malformed, Transient
 from kaban_dispatcher.model import (
+    Lane,
+    SkillRoute,
+    parse_card,
     parse_card_list,
     parse_identity,
     parse_run,
@@ -68,3 +71,114 @@ def test_card_without_lane_revision_is_refused(build: FakeKaban) -> None:
 def test_bad_identity_answers(answer: dict[str, object]) -> None:
     with pytest.raises(Malformed):
         parse_identity(answer)
+
+
+def test_parse_card_type() -> None:
+    base = {
+        "id": "task-0001",
+        "board": "build",
+        "lane": "work",
+        "lane_revision": 1,
+        "depends_on": [],
+        "run": None,
+    }
+    assert parse_card(base).type is None
+    assert parse_card({**base, "type": None}).type is None
+    assert parse_card({**base, "type": "slack-amy"}).type == "slack-amy"
+    assert parse_card({**base, "type": 123}).type is None
+
+
+def test_parse_workflow_skills_by_type_variants() -> None:
+    empty_wf = parse_workflow(
+        full_workflow(workflow_w(lane_work={"skills_by_type": None}))
+    )
+    assert empty_wf.lanes["work"].skills_by_type == ()
+
+    empty_map_wf = parse_workflow(
+        full_workflow(workflow_w(lane_work={"skills_by_type": {}}))
+    )
+    assert empty_map_wf.lanes["work"].skills_by_type == ()
+
+    routed_wf = parse_workflow(
+        full_workflow(
+            workflow_w(
+                lane_work={
+                    "skill": "amy-process",
+                    "runner": "amy-worker",
+                    "skills_by_type": {
+                        "slack-amy": "amy-slack-intake",
+                        "duty:*": {"skill": "amy-ritual"},
+                        "duty:morning": {
+                            "skill": "amy-morning",
+                            "runner": None,
+                        },
+                        "inbox:email": {
+                            "skill": "amy-untrusted-triage",
+                            "runner": "amy-untrusted",
+                        },
+                    },
+                }
+            )
+        )
+    )
+    lane = routed_wf.lanes["work"]
+    assert lane.skills_by_type == (
+        ("slack-amy", SkillRoute("amy-slack-intake", None)),
+        ("duty:*", SkillRoute("amy-ritual", None)),
+        ("duty:morning", SkillRoute("amy-morning", None)),
+        ("inbox:email", SkillRoute("amy-untrusted-triage", "amy-untrusted")),
+    )
+    assert lane.possible_runners() == frozenset({"amy-worker", "amy-untrusted"})
+    assert lane.possible_skills() == frozenset(
+        {
+            "amy-process",
+            "amy-slack-intake",
+            "amy-ritual",
+            "amy-morning",
+            "amy-untrusted-triage",
+        }
+    )
+    # Exact match beats earlier glob; globs run in declared order; others fall back.
+    assert lane.resolve_skill_runner("slack-amy") == ("amy-slack-intake", "amy-worker")
+    assert lane.resolve_skill_runner("duty:morning") == ("amy-morning", "amy-worker")
+    assert lane.resolve_skill_runner("duty:evening") == ("amy-ritual", "amy-worker")
+    assert lane.resolve_skill_runner("inbox:email") == (
+        "amy-untrusted-triage",
+        "amy-untrusted",
+    )
+    assert lane.resolve_skill_runner("other") == ("amy-process", "amy-worker")
+    assert lane.resolve_skill_runner(None) == ("amy-process", "amy-worker")
+
+    # Fingerprint reflects skills_by_type changes.
+    plain_wf = parse_workflow(full_workflow(workflow_w()))
+    assert routed_wf.fingerprint != plain_wf.fingerprint
+
+
+def test_lane_possible_runners_and_skills_omit_none() -> None:
+    lane = Lane(
+        slug="work",
+        kind="agent",
+        skill=None,
+        runner=None,
+        skills_by_type=(("slack-amy", SkillRoute("amy-slack-intake", None)),),
+    )
+    assert lane.possible_runners() == frozenset()
+    assert lane.possible_skills() == frozenset({"amy-slack-intake"})
+    assert lane.resolve_skill_runner("slack-amy") == ("amy-slack-intake", None)
+
+
+@pytest.mark.parametrize(
+    "bad_routes",
+    [
+        ["not-a-dict"],
+        {"": "amy-slack-intake"},
+        {"slack-amy": 42},
+        {"slack-amy": {}},
+        {"slack-amy": {"skill": 123}},
+        {"slack-amy": {"skill": "amy-slack-intake", "runner": 7}},
+    ],
+)
+def test_bad_skills_by_type_raises_malformed(bad_routes: object) -> None:
+    raw = full_workflow(workflow_w(lane_work={"skills_by_type": bad_routes}))
+    with pytest.raises(Malformed):
+        parse_workflow(raw)

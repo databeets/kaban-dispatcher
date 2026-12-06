@@ -1,5 +1,6 @@
 """Small parsed views of the server's JSON: only the keys the dispatcher reads."""
 
+import fnmatch
 import json
 import re
 from collections.abc import Mapping
@@ -43,11 +44,49 @@ def _integer(data: Mapping[str, Any], key: str, what: str) -> int:
 
 
 @dataclass(frozen=True)
+class SkillRoute:
+    skill: str
+    runner: str | None = None
+
+
+@dataclass(frozen=True)
 class Lane:
     slug: str
     kind: str
     skill: str | None
     runner: str | None
+    skills_by_type: tuple[tuple[str, SkillRoute], ...] = ()
+
+    def resolve_skill_runner(
+        self, card_type: str | None
+    ) -> tuple[str | None, str | None]:
+        """Resolve `(skill, runner)` for `card_type`: exact match, glob, or fallback."""
+        if card_type is not None and self.skills_by_type:
+            for pattern, route in self.skills_by_type:
+                if pattern == card_type:
+                    runner = route.runner if route.runner is not None else self.runner
+                    return route.skill, runner
+            for pattern, route in self.skills_by_type:
+                if fnmatch.fnmatchcase(card_type, pattern):
+                    runner = route.runner if route.runner is not None else self.runner
+                    return route.skill, runner
+        return self.skill, self.runner
+
+    def possible_runners(self) -> frozenset[str]:
+        """All non-None runners referenced by `runner` or `skills_by_type`."""
+        runners = {
+            route.runner for _, route in self.skills_by_type if route.runner is not None
+        }
+        if self.runner is not None:
+            runners.add(self.runner)
+        return frozenset(runners)
+
+    def possible_skills(self) -> frozenset[str]:
+        """All non-None skills referenced by `skill` or `skills_by_type`."""
+        skills = {route.skill for _, route in self.skills_by_type}
+        if self.skill is not None:
+            skills.add(self.skill)
+        return frozenset(skills)
 
 
 @dataclass(frozen=True)
@@ -65,6 +104,30 @@ class Workflow:
         return self.outcomes.get(lane, {}).get(outcome)
 
 
+def _parse_skills_by_type(
+    lane: Mapping[str, Any],
+) -> tuple[tuple[str, SkillRoute], ...]:
+    raw = lane.get("skills_by_type")
+    if raw is None:
+        return ()
+    mapping = _object(raw, "lane skills_by_type")
+    routes: list[tuple[str, SkillRoute]] = []
+    for pattern, target in mapping.items():
+        if not isinstance(pattern, str) or not pattern:
+            raise Malformed("lane skills_by_type has an invalid pattern")
+        if isinstance(target, str):
+            routes.append((pattern, SkillRoute(skill=target)))
+        elif isinstance(target, dict):
+            skill = _string(target, "skill", "lane skill route")
+            runner_value = target.get("runner")
+            if runner_value is not None and not isinstance(runner_value, str):
+                raise Malformed("lane skill route has a runner that is not a string")
+            routes.append((pattern, SkillRoute(skill=skill, runner=runner_value)))
+        else:
+            raise Malformed("lane skills_by_type route must be a string or object")
+    return tuple(routes)
+
+
 def parse_workflow(value: Any) -> Workflow:
     data = _object(value, "workflow")
     lanes_value = data.get("lanes")
@@ -79,6 +142,7 @@ def parse_workflow(value: Any) -> Workflow:
             kind=_string(lane, "kind", "lane"),
             skill=_optional_string(lane, "skill", "lane"),
             runner=_optional_string(lane, "runner", "lane"),
+            skills_by_type=_parse_skills_by_type(lane),
         )
     actors = _object(data.get("actors"), "workflow actors")
     dispatchers = actors.get("dispatcher")
@@ -141,6 +205,7 @@ class Card:
     ai_budget_usd: float | None
     repo: str | None = None
     change: str | None = None
+    type: str | None = None
 
     @property
     def number(self) -> int:
@@ -167,6 +232,9 @@ def parse_card(value: Any) -> Card:
     change = data.get("change")
     if not isinstance(change, str):
         change = None
+    card_type = data.get("type")
+    if not isinstance(card_type, str):
+        card_type = None
     return Card(
         id=_string(data, "id", "card"),
         board=_string(data, "board", "card"),
@@ -177,6 +245,7 @@ def parse_card(value: Any) -> Card:
         ai_budget_usd=budget,
         repo=repo,
         change=change,
+        type=card_type,
     )
 
 

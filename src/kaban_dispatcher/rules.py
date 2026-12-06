@@ -19,14 +19,40 @@ def safe_skill_name(name: str) -> bool:
     return _SAFE_SKILL.fullmatch(name) is not None and ".." not in name
 
 
+class _UnsetType:
+    pass
+
+
+_UNSET = _UnsetType()
+
+
 def served_lane(
-    workflow: Workflow, slug: str, profiles: Collection[str]
+    workflow: Workflow,
+    slug: str,
+    profiles: Collection[str],
+    *,
+    card_type: str | None | _UnsetType = _UNSET,
 ) -> Lane | None:
-    """The lane, when it is an `agent` lane whose runner names a profile exactly."""
+    """The lane when served for `card_type`, or potentially served when omitted."""
     lane = workflow.lanes.get(slug)
-    if lane is None or lane.kind != "agent" or lane.runner not in profiles:
+    if lane is None or lane.kind != "agent":
         return None
-    return lane
+    if isinstance(card_type, _UnsetType):
+        return lane if lane.possible_runners() & set(profiles) else None
+    _, runner = lane.resolve_skill_runner(card_type)
+    return lane if runner in profiles else None
+
+
+def resolve_card_target(
+    lane: Lane, card_type: str | None, profiles: Collection[str]
+) -> tuple[str | None, str] | None:
+    """Return `(skill_name, runner)` if `lane` serves `card_type` under `profiles`."""
+    if lane.kind != "agent":
+        return None
+    skill_name, runner = lane.resolve_skill_runner(card_type)
+    if runner is None or runner not in profiles:
+        return None
+    return skill_name, runner
 
 
 def is_blocked(card: Card, cards_by_id: Mapping[str, Card], workflow: Workflow) -> bool:
@@ -60,6 +86,8 @@ class Claim:
     card: Card
     lane: Lane
     skill: bytes
+    skill_name: str | None
+    runner: str
 
 
 @dataclass(frozen=True)
@@ -67,6 +95,8 @@ class Skip:
     card: Card
     lane: Lane
     reason: str  # has-run, blocked, skill-missing, no-slot
+    skill_name: str | None = None
+    runner: str | None = None
 
 
 @dataclass(frozen=True)
@@ -111,7 +141,7 @@ def plan_board(
     for card in sorted(cards, key=lambda card: card.number):
         if only is not None and card.id != only:
             continue
-        lane = served_lane(workflow, card.lane, view.profiles)
+        lane = served_lane(workflow, card.lane, view.profiles, card_type=card.type)
         if lane is None:
             continue
         action = decide(
@@ -120,8 +150,7 @@ def plan_board(
         if action is not None:
             actions.append(action)
             if isinstance(action, Claim):
-                assert lane.runner is not None
-                slots.take(lane.runner)
+                slots.take(action.runner)
     return actions
 
 
@@ -136,6 +165,10 @@ def decide(
     skill_lookup: SkillLookup,
 ) -> Action | None:
     """The steps of design decision 5 for one card in a served lane."""
+    target = resolve_card_target(lane, card.type, view.profiles)
+    if target is None:
+        return None
+    skill_name, runner = target
     key = (board, card.id)
     visit = (board, card.id, card.lane_revision)
     run = card.run
@@ -154,17 +187,16 @@ def decide(
         if (board, card.id, run.id) not in view.caught_up:
             return CatchUp(card, lane)
     if run is not None and not readopt:
-        return Skip(card, lane, "has-run")
+        return Skip(card, lane, "has-run", skill_name=skill_name, runner=runner)
     if key in view.claiming or visit in view.attempted:
         return None
     if is_blocked(card, cards_by_id, workflow):
-        return Skip(card, lane, "blocked")
-    skill = skill_lookup(lane.skill)
+        return Skip(card, lane, "blocked", skill_name=skill_name, runner=runner)
+    skill = skill_lookup(skill_name)
     if skill is None:
-        return Skip(card, lane, "skill-missing")
-    assert lane.runner is not None
-    if not slots.free(lane.runner):
-        return Skip(card, lane, "no-slot")
+        return Skip(card, lane, "skill-missing", skill_name=skill_name, runner=runner)
+    if not slots.free(runner):
+        return Skip(card, lane, "no-slot", skill_name=skill_name, runner=runner)
     if view.stopping:
         return None
-    return Claim(card, lane, skill)
+    return Claim(card, lane, skill, skill_name=skill_name, runner=runner)

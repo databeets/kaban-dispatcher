@@ -5,7 +5,7 @@ from pathlib import Path
 from typing import Any
 
 from tests.conftest import Folder
-from tests.fake_kaban import FakeKaban
+from tests.fake_kaban import FakeKaban, workflow_w
 from tests.test_cli import free_port
 from tests.test_start import Tokens
 
@@ -215,3 +215,63 @@ def test_check_with_server_token_and_identity_off_is_only_noted(
     assert [(n["profile"], n["reason"]) for n in notes] == [
         ("stand-in", "reporter-token-missing")
     ]
+
+
+def test_check_skills_by_type_validates_only_served_routes(
+    kaban: FakeKaban, folder: Folder
+) -> None:
+    wf = workflow_w(
+        lane_work={
+            "skill": "amy-process",
+            "runner": "stand-in",
+            "skills_by_type": {
+                "slack-amy": "amy-slack-intake",
+                "duty:*": {"skill": "amy-ritual"},
+                "inbox:email": {
+                    "skill": "amy-untrusted-triage",
+                    "runner": "amy-untrusted",
+                },
+            },
+        },
+        lane_other={
+            "skill": "do-work",
+            "runner": "elsewhere",
+            "skills_by_type": {
+                "urgent": {"skill": "urgent-work", "runner": "urgent-runner"},
+            },
+        },
+    )
+    kaban.create_board("build", wf)
+    (folder.path / "skills" / "amy-process.md").write_text("Fallback.\n")
+    (folder.path / "skills" / "amy-slack-intake.md").write_text("Slack.\n")
+    (folder.path / "skills" / "amy-ritual.md").write_text("Ritual.\n")
+    # Note: `amy-untrusted-triage` is NOT present, and `stand-in` does not serve it.
+    status, lines = check(folder)
+    assert status == 0
+    assert findings(lines, "check.problem") == []
+
+    # Missing a skill routed to a served profile fails check.
+    (folder.path / "skills" / "amy-ritual.md").unlink()
+    status, lines = check(folder)
+    assert status == 6
+    (problem,) = findings(lines, "check.problem")
+    assert (problem["board"], problem["lane"], problem["reason"]) == (
+        "build",
+        "work",
+        "skill-missing",
+    )
+    assert "amy-ritual" in str(problem["message"])
+
+    # A profile used ONLY via skills_by_type (not lane.runner) is not flagged unused.
+    (folder.path / "skills" / "urgent-work.md").write_text("Urgent.\n")
+    (folder.path / "skills" / "amy-ritual.md").write_text("Ritual.\n")
+    urgent_profile = {
+        "command": [str(folder.standin.path), "{card}", "{run}"],
+        "reporter": "agent:urgent-runner",
+    }
+    status, lines = check(folder, profiles={"urgent-runner": urgent_profile})
+    assert status == 0
+    assert findings(lines, "check.problem") == []
+    assert [
+        n for n in findings(lines, "check.note") if n.get("reason") == "profile-unused"
+    ] == []

@@ -3,6 +3,8 @@
 import threading
 import time
 
+import pytest
+
 from tests.conftest import Folder, wait_for
 from tests.fake_kaban import Delay, FakeKaban, Request, workflow_w
 from tests.test_dispatch import quiet, started
@@ -135,3 +137,19 @@ def test_owner_and_dispatcher_end_the_same_run(
     assert time.monotonic() - exit_at < 5
     run = build.runs("build", card)[0]
     assert (run["note"], run["ended_by"]) == ("Stop.", "owner")
+
+
+@pytest.mark.parametrize("outcome", ["needs-input", "failed"])
+def test_null_outcome_leaves_card_in_place(
+    kaban: FakeKaban, folder: Folder, outcome: str
+) -> None:
+    outcomes = {"work": {"done": "review", "needs-input": None, "failed": None}}
+    kaban.create_board("build", workflow_w(outcomes=outcomes))
+    program = started(folder, plan=f"report:{outcome};exit:0")
+    card = kaban.card_in("build", "work")
+    line = program.wait_line("move.skipped", card=card, timeout=5)
+    assert (line["outcome"], line["reason"]) == (outcome, "no-target")
+    quiet(1.5)
+    state = kaban.boards["build"].cards[card]
+    assert (state["lane"], state["revision"], state["lane_revision"]) == ("work", 2, 2)
+    assert len(program.events("move.skipped", card=card)) == 1

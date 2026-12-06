@@ -14,7 +14,7 @@ from kaban_dispatcher.eta import (
     format_utc,
     parse_utc,
 )
-from kaban_dispatcher.model import Card, Lane, RunSummary, Workflow
+from kaban_dispatcher.model import Card, Lane, RunSummary, SkillRoute, Workflow
 from tests.conftest import make_token
 
 NOW = datetime(2026, 11, 29, 14, 0, 0, tzinfo=UTC)
@@ -55,6 +55,7 @@ def _card(
     *,
     depends_on: tuple[str, ...] = (),
     run: RunSummary | None = None,
+    card_type: str | None = None,
 ) -> Card:
     return Card(
         id=card_id,
@@ -64,6 +65,7 @@ def _card(
         depends_on=depends_on,
         run=run,
         ai_budget_usd=None,
+        type=card_type,
     )
 
 
@@ -299,3 +301,53 @@ def test_estimate_board_cards_paired_profile_and_global_slots(tmp_path: Path) ->
     assert estimates["task-0002"].remaining_seconds == 200.0
     assert estimates["task-0003"].remaining_seconds == 200.0
     assert estimates["task-0003"].eta_note == f"Queued #2 · est. {fmt_dur(200.0)}"
+
+
+def test_estimate_board_cards_uses_skills_by_type_effective_runner(
+    tmp_path: Path,
+) -> None:
+    history = EtaHistory(tmp_path / "eta-history.json")
+    history.record("work", "amy-worker", 120.0)
+    history.record("work", "amy-untrusted", 60.0)
+    wf = _workflow(
+        Lane(
+            "work",
+            "agent",
+            "amy-process",
+            "amy-worker",
+            skills_by_type=(
+                ("slack-amy", SkillRoute("amy-slack-intake", None)),
+                (
+                    "inbox:email",
+                    SkillRoute("amy-untrusted-triage", "amy-untrusted"),
+                ),
+                ("external", SkillRoute("ext-skill", "other-host")),
+            ),
+        )
+    )
+    profiles = {
+        "amy-worker": _profile("amy-worker", max_parallel=1),
+        "amy-untrusted": _profile("amy-untrusted", max_parallel=1),
+    }
+    cards = [
+        _card("task-0001", "work", card_type="slack-amy"),
+        _card("task-0002", "work", card_type="inbox:email"),
+        _card("task-0003", "work", card_type="external"),
+        _card("task-0004", "work", card_type=None),
+    ]
+    estimates = estimate_board_cards(
+        NOW,
+        wf,
+        cards,
+        {},
+        max_runs=4,
+        profiles=profiles,
+        history=history,
+    )
+    # task-0003 routes to unserved `other-host` and is skipped.
+    assert "task-0003" not in estimates
+    # task-0001 uses amy-worker (120s); task-0002 uses amy-untrusted (60s).
+    assert estimates["task-0001"].remaining_seconds == 120.0
+    assert estimates["task-0002"].remaining_seconds == 60.0
+    # task-0004 falls back to amy-worker, so it waits 120s behind task-0001 -> 240s.
+    assert estimates["task-0004"].remaining_seconds == 240.0

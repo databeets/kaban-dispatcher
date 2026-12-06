@@ -19,7 +19,7 @@ from pathlib import Path
 
 from kaban_dispatcher.config import Profile
 from kaban_dispatcher.model import Card, Workflow
-from kaban_dispatcher.rules import served_lane
+from kaban_dispatcher.rules import resolve_card_target
 from kaban_dispatcher.tokens import hide_tokens
 
 MAX_HISTORY_SAMPLES = 20
@@ -307,10 +307,14 @@ def estimate_board_cards(
     for card in ordered:
         if card.id in running_estimates or card.run is not None:
             continue
-        lane = served_lane(workflow, card.lane, profiles)
-        if lane is None or lane.runner is None:
+        lane = workflow.lanes.get(card.lane)
+        if lane is None:
             continue
-        profile = profiles[lane.runner]
+        target = resolve_card_target(lane, card.type, profiles)
+        if target is None:
+            continue
+        _skill_name, runner = target
+        profile = profiles[runner]
         blockers = [
             dep
             for dep in card.depends_on

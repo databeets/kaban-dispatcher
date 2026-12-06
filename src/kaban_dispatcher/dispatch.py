@@ -60,6 +60,7 @@ _MAX_CONCURRENT_CLAIMS = 16
 _MAX_CONCURRENT_ETA_PUSHES = 8
 _RUNNING_ETA_SHIFT_S = 30.0
 _QUEUED_ETA_SHIFT_S = 60.0
+_RECHECK_FIELDS = frozenset({"depends_on", "lane_revision", "type"})
 
 _ELAPSED_PAREN = re.compile(r"\s*\([^()]*elapsed\)$")
 _ELAPSED_DOT = re.compile(r"\s*·\s*[^·]*elapsed$")
@@ -330,7 +331,9 @@ class Dispatcher:
                 self._spawn_event(self._card_moved(board, card, lane))
         elif kind == "card.updated" and isinstance(card, str):
             fields = event.get("fields")
-            if isinstance(fields, list) and "depends_on" in fields:
+            if isinstance(fields, list) and any(
+                field in _RECHECK_FIELDS for field in fields
+            ):
                 self._spawn_event(self._check_card(board, card))
 
     def _spawn_event(self, work: Coroutine[Any, Any, None]) -> None:
@@ -768,28 +771,41 @@ class Dispatcher:
         claim_tasks: list[asyncio.Task[bool]] = []
         for action in actions:
             if isinstance(action, Skip):
-                self._log_skip(board, action.card, action.lane, action.reason)
+                self._log_skip(
+                    board,
+                    action.card,
+                    action.lane,
+                    action.reason,
+                    action.runner,
+                    action.skill_name,
+                )
             elif isinstance(action, CatchUp):
                 self._catch_up(board, action.card)
             elif isinstance(action, Claim):
                 if self.s.stop.stopping or board in self.dropped:
                     break
                 lane = action.lane
-                assert lane.runner is not None
                 key = (board, action.card.id)
                 visit = (board, action.card.id, action.card.lane_revision)
                 if key in self.held or key in self.claiming or visit in self.attempted:
                     continue
-                if not self._slots().free(lane.runner):
-                    self._log_skip(board, action.card, lane, "no-slot")
+                if not self._slots().free(action.runner):
+                    self._log_skip(
+                        board,
+                        action.card,
+                        lane,
+                        "no-slot",
+                        action.runner,
+                        action.skill_name,
+                    )
                     continue
                 claim_tasks.append(
                     self._start_claim(
                         board,
                         action.card,
                         lane.slug,
-                        lane.runner,
-                        lane.skill,
+                        action.runner,
+                        action.skill_name,
                         action.skill,
                     )
                 )
@@ -807,9 +823,27 @@ class Dispatcher:
         tasks = self._schedule_actions(board, workflow, cards, only=only)
         return await self._await_claims(tasks)
 
-    def _log_skip(self, board: str, card: Card, lane: Lane, reason: str) -> None:
+    def _log_skip(
+        self,
+        board: str,
+        card: Card,
+        lane: Lane,
+        reason: str,
+        runner: str | None = None,
+        skill_name: str | None = None,
+    ) -> None:
+        resolved_runner = runner if runner is not None else lane.runner
+        resolved_skill = skill_name if runner is not None else lane.skill
         if not self.s.log.once(
-            ("card.skipped", board, card.id, card.lane_revision, reason)
+            (
+                "card.skipped",
+                board,
+                card.id,
+                card.lane_revision,
+                reason,
+                resolved_runner,
+                resolved_skill,
+            )
         ):
             return
         self.s.log.emit(
@@ -820,8 +854,8 @@ class Dispatcher:
             run=None if card.run is None else card.run.id,
             lane=lane.slug,
             lane_revision=card.lane_revision,
-            runner=lane.runner,
-            skill=lane.skill,
+            runner=resolved_runner,
+            skill=resolved_skill,
             reason=reason,
         )
 

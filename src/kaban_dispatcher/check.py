@@ -1,10 +1,28 @@
 """`--check`: the configuration and what the dispatcher can see of the server."""
 
+from collections.abc import Collection
+
 from kaban_dispatcher.dispatch import read_skill, skill_candidate_paths
 from kaban_dispatcher.errors import Refused, TokenRefused, Transient
+from kaban_dispatcher.model import Lane
 from kaban_dispatcher.rules import served_lane
 from kaban_dispatcher.services import Services
 from kaban_dispatcher.start import identity_problem
+
+
+def _lane_skills_for_profiles(lane: Lane, profiles: Collection[str]) -> list[str]:
+    """Distinct skill names on `lane` whose effective runner is in `profiles`."""
+    skills: list[str] = []
+    seen: set[str] = set()
+    if lane.runner in profiles and lane.skill is not None:
+        seen.add(lane.skill)
+        skills.append(lane.skill)
+    for _, route in lane.skills_by_type:
+        effective_runner = route.runner if route.runner is not None else lane.runner
+        if effective_runner in profiles and route.skill not in seen:
+            seen.add(route.skill)
+            skills.append(route.skill)
+    return skills
 
 
 async def run_check(services: Services) -> int:
@@ -54,7 +72,8 @@ async def run_check(services: Services) -> int:
             for lane in workflow.lanes.values()
             if served_lane(workflow, lane.slug, settings.profiles) is not None
         ]
-        used.update(lane.runner for lane in lanes if lane.runner is not None)
+        for lane in lanes:
+            used.update(lane.possible_runners() & set(settings.profiles))
         found = 0
         if lanes and settings.actor not in workflow.dispatchers:
             found += 1
@@ -66,29 +85,29 @@ async def run_check(services: Services) -> int:
                 reason="not-dispatcher",
             )
         for lane in lanes:
-            if read_skill(settings.skills_dirs, lane.skill) is None:
-                found += 1
-                assert lane.skill is not None
-                candidates = skill_candidate_paths(settings.skills_dirs, lane.skill)
-                if candidates:
-                    searched = ", ".join(str(path) for path in candidates)
-                    message = (
-                        f"the skill file for {lane.skill} is missing or cannot "
-                        f"be read; searched: {searched}"
+            for skill_name in _lane_skills_for_profiles(lane, settings.profiles):
+                if read_skill(settings.skills_dirs, skill_name) is None:
+                    found += 1
+                    candidates = skill_candidate_paths(settings.skills_dirs, skill_name)
+                    if candidates:
+                        searched = ", ".join(str(path) for path in candidates)
+                        message = (
+                            f"the skill file for {skill_name} is missing or cannot "
+                            f"be read; searched: {searched}"
+                        )
+                    else:
+                        message = (
+                            f"the skill file for {skill_name} is missing or cannot "
+                            "be read (unsafe skill name)"
+                        )
+                    log.emit(
+                        "check.problem",
+                        message,
+                        board=board,
+                        subject="lane",
+                        lane=lane.slug,
+                        reason="skill-missing",
                     )
-                else:
-                    message = (
-                        f"the skill file for {lane.skill} is missing or cannot "
-                        "be read (unsafe skill name)"
-                    )
-                log.emit(
-                    "check.problem",
-                    message,
-                    board=board,
-                    subject="lane",
-                    lane=lane.slug,
-                    reason="skill-missing",
-                )
         if not found:
             log.emit(
                 "check.ok",

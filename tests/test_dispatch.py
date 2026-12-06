@@ -386,3 +386,166 @@ def test_a_sweep_after_each_reconnect(build: FakeKaban, folder: Folder) -> None:
     refuse[0] = False
     claimed(build, card, timeout=3)
     assert program.events("sweep.started", trigger="reconnect")
+
+
+def test_skills_by_type_dispatch_and_runner_isolation(
+    kaban: FakeKaban, folder: Folder
+) -> None:
+    wf = workflow_w(
+        lane_work={
+            "skill": "amy-process",
+            "runner": "amy-worker",
+            "skills_by_type": {
+                "slack-amy": "amy-slack-intake",
+                "duty:*": {"skill": "amy-ritual"},
+                "inbox:email": {
+                    "skill": "amy-untrusted-triage",
+                    "runner": "amy-untrusted",
+                },
+            },
+        }
+    )
+    kaban.create_board("build", wf)
+    (folder.path / "skills" / "amy-process.md").write_text("Process fallback.\n")
+    (folder.path / "skills" / "amy-slack-intake.md").write_text("Slack intake.\n")
+    (folder.path / "skills" / "amy-ritual.md").write_text("Ritual duty.\n")
+    (folder.path / "skills" / "amy-untrusted-triage.md").write_text(
+        "Untrusted triage.\n"
+    )
+
+    worker_profile = {
+        "command": [str(folder.standin.path), "{card}", "{run}"],
+        "reporter": "agent:amy-worker",
+        "timeout": 20,
+        "max_parallel": 4,
+        "env": {
+            "STANDIN_DIR": str(folder.standin.record),
+            "STANDIN_PLAN": "report:done;exit:0",
+        },
+    }
+    program = started(
+        folder,
+        timing={"sweep_interval": 600},
+        profiles={"amy-worker": worker_profile},
+    )
+
+    c_slack = kaban.card_in("build", "work", type="slack-amy")
+    c_duty = kaban.card_in("build", "work", type="duty:morning")
+    c_email = kaban.card_in("build", "work", type="inbox:email")
+    c_plain = kaban.card_in("build", "work")
+
+    wait_for(
+        lambda: all(
+            kaban.card_lane("build", cid) == "review"
+            for cid in (c_slack, c_duty, c_plain)
+        ),
+        timeout=5,
+    )
+
+    quiet(1.0)
+    assert kaban.runs("build", c_email) == []
+    assert kaban.card_lane("build", c_email) == "work"
+
+    expected = {
+        c_slack: ("amy-slack-intake", "Slack intake.\n"),
+        c_duty: ("amy-ritual", "Ritual duty.\n"),
+        c_plain: ("amy-process", "Process fallback.\n"),
+    }
+    for cid, (skill_name, skill_body) in expected.items():
+        (run,) = kaban.runs("build", cid)
+        assert (run["skill"], run["runner"]) == (skill_name, "amy-worker")
+        start = folder.standin.start_of(cid)
+        assert start is not None
+        assert start["env"]["KABAN_SKILL"] == skill_name
+        assert start["files"]["skill.md"] == skill_body
+
+    # A second dispatcher serving `amy-untrusted` picks up `inbox:email`.
+    untrusted_profile = {
+        "command": [str(folder.standin.path), "{card}", "{run}"],
+        "reporter": "agent:amy-untrusted",
+        "timeout": 20,
+        "env": {
+            "STANDIN_DIR": str(folder.standin.record),
+            "STANDIN_PLAN": "report:done;exit:0",
+        },
+    }
+    folder.config(
+        actor="dispatcher-2",
+        state_dir="state-2",
+        name="untrusted.toml",
+        timing={"sweep_interval": 600},
+        profiles={"amy-untrusted": untrusted_profile},
+    )
+    second = folder.run(config="untrusted.toml", name="untrusted")
+    second.wait_line("sweep.finished")
+    wait_for(lambda: kaban.card_lane("build", c_email) == "review", timeout=5)
+    (email_run,) = kaban.runs("build", c_email)
+    assert (email_run["skill"], email_run["runner"], email_run["claimed_by"]) == (
+        "amy-untrusted-triage",
+        "amy-untrusted",
+        "dispatcher-2",
+    )
+    email_start = folder.standin.start_of(c_email)
+    assert email_start is not None
+    assert email_start["env"]["KABAN_SKILL"] == "amy-untrusted-triage"
+    assert email_start["files"]["skill.md"] == "Untrusted triage.\n"
+    program.signal()
+    second.signal()
+    assert program.wait() == 0
+    assert second.wait() == 0
+
+
+def test_card_updated_lane_revision_auto_resumes_needs_input(
+    kaban: FakeKaban, folder: Folder
+) -> None:
+    outcomes = {"work": {"done": "review", "needs-input": None, "failed": None}}
+    kaban.create_board("build", workflow_w(outcomes=outcomes))
+    program = started(
+        folder,
+        timing={"sweep_interval": 600},
+        plan="report:needs-input;exit:0",
+    )
+    card = kaban.card_in("build", "work")
+    program.wait_line("move.skipped", card=card, outcome="needs-input", timeout=5)
+    program.wait_line("card.skipped", card=card, reason="has-run", timeout=5)
+    assert len(kaban.runs("build", card)) == 1
+    assert kaban.card_lane("build", card) == "work"
+
+    # Owner answers question -> Kaban bumps lane_revision & emits card.updated.
+    kaban.edit("build", card, lane_revision=3)
+    wait_for(lambda: len(kaban.runs("build", card)) == 2, timeout=5)
+    runs = kaban.runs("build", card)
+    assert (runs[1]["id"], runs[1]["lane_revision"]) == ("r2", 3)
+    wait_for(lambda: len(folder.standin.starts()) == 2, timeout=5)
+    assert program.events("sweep.started", trigger="interval") == []
+
+
+def test_card_updated_type_rechecks_and_claims_card(
+    kaban: FakeKaban, folder: Folder
+) -> None:
+    wf = workflow_w(
+        lane_work={
+            "skill": "amy-process",
+            "runner": "elsewhere",
+            "skills_by_type": {
+                "slack-amy": {"skill": "amy-slack-intake", "runner": "stand-in"},
+            },
+        }
+    )
+    kaban.create_board("build", wf)
+    (folder.path / "skills" / "amy-slack-intake.md").write_text("Slack intake.\n")
+    program = started(
+        folder,
+        timing={"sweep_interval": 600},
+        plan="report:done;exit:0",
+    )
+    card = kaban.card_in("build", "work")
+    quiet(0.6)
+    assert kaban.runs("build", card) == []
+
+    # Changing type to one served by `stand-in` fires card.updated(fields=["type"]).
+    kaban.edit("build", card, type="slack-amy")
+    wait_for(lambda: kaban.card_lane("build", card) == "review", timeout=5)
+    (run,) = kaban.runs("build", card)
+    assert (run["skill"], run["runner"]) == ("amy-slack-intake", "stand-in")
+    assert program.events("sweep.started", trigger="interval") == []

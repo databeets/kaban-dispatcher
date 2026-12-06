@@ -5,6 +5,7 @@ the requests the dispatcher makes (and the owner's requests a test needs), and h
 switches to delay, drop or refuse chosen requests. It is not the Kaban server.
 """
 
+import fnmatch
 import json
 import queue
 import socket
@@ -132,8 +133,9 @@ class Board:
 
 
 def full_workflow(definition: JSON) -> JSON:
-    lanes = [
-        {
+    lanes: list[JSON] = []
+    for lane in definition["lanes"]:
+        entry: JSON = {
             "slug": lane["slug"],
             "name": lane["name"],
             "kind": lane["kind"],
@@ -141,8 +143,9 @@ def full_workflow(definition: JSON) -> JSON:
             "skill": lane.get("skill"),
             "runner": lane.get("runner"),
         }
-        for lane in definition["lanes"]
-    ]
+        if "skills_by_type" in lane:
+            entry["skills_by_type"] = json.loads(json.dumps(lane["skills_by_type"]))
+        lanes.append(entry)
     actors = definition.get("actors") or {}
     outcomes: JSON = {}
     for slug, targets in (definition.get("outcomes") or {}).items():
@@ -157,6 +160,29 @@ def full_workflow(definition: JSON) -> JSON:
         },
         "outcomes": outcomes,
     }
+
+
+def _resolve_lane_skill_runner(
+    lane: JSON, card_type: str | None
+) -> tuple[str | None, str | None]:
+    default_skill: str | None = lane.get("skill")
+    default_runner: str | None = lane.get("runner")
+    routes = lane.get("skills_by_type")
+    if card_type is None or not isinstance(routes, dict):
+        return default_skill, default_runner
+    entries: list[tuple[str, str, str | None]] = []
+    for pattern, target in routes.items():
+        if isinstance(target, str):
+            entries.append((pattern, target, None))
+        elif isinstance(target, dict):
+            entries.append((pattern, target["skill"], target.get("runner")))
+    for pattern, skill, runner in entries:
+        if pattern == card_type:
+            return skill, (runner if runner is not None else default_runner)
+    for pattern, skill, runner in entries:
+        if fnmatch.fnmatchcase(card_type, pattern):
+            return skill, (runner if runner is not None else default_runner)
+    return default_skill, default_runner
 
 
 class FakeKaban:
@@ -346,6 +372,7 @@ class FakeKaban:
         body: str = "",
         repo: str | None = None,
         change: str | None = None,
+        type: str | None = None,
     ) -> JSON:
         with self.lock:
             board = self.board(key)
@@ -357,7 +384,7 @@ class FakeKaban:
                 "board": key,
                 "title": title,
                 "lane": board.workflow["start"],
-                "type": None,
+                "type": type,
                 "goal": None,
                 "impact": None,
                 "urgency": None,
@@ -541,6 +568,7 @@ class FakeKaban:
                 other = board.cards.get(dependency)
                 if other is None or self.lane_kind(board, other["lane"]) != "done":
                     raise problem(409, "blocked", reason="blocked")
+            skill, runner = _resolve_lane_skill_runner(lane, state.get("type"))
             run: JSON = {
                 "id": f"r{len(state['runs']) + 1}",
                 "board": key,
@@ -548,8 +576,8 @@ class FakeKaban:
                 "lane": state["lane"],
                 "lane_revision": lane_revision,
                 "state": "claimed",
-                "skill": lane["skill"],
-                "runner": lane["runner"],
+                "skill": skill,
+                "runner": runner,
                 "claimed_by": actor,
                 "reporter": reporter,
                 "claimed": now(),
@@ -714,7 +742,10 @@ class FakeKaban:
                         "cards": [self.card_json(state, body=False) for state in cards]
                     }
             case "POST", ["boards", key, "cards"]:
-                return 201, self.create_card(key, body["title"], actor)
+                card_type = body.get("type")
+                if card_type is not None and not isinstance(card_type, str):
+                    return 400, {"error": "type must be a string"}
+                return 201, self.create_card(key, body["title"], actor, type=card_type)
             case "GET", ["boards", key, "cards", card]:
                 with self.lock:
                     return 200, self.card_json(self.card_state(key, card)[1], body=True)

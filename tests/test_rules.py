@@ -10,7 +10,9 @@ from kaban_dispatcher.rules import (
     Slots,
     View,
     plan_board,
+    resolve_card_target,
     safe_skill_name,
+    served_lane,
 )
 from tests.fake_kaban import full_workflow, workflow_w
 
@@ -27,6 +29,7 @@ def card(
     run: RunSummary | None = None,
     depends_on: tuple[str, ...] = (),
     lane_revision: int = 2,
+    card_type: str | None = None,
 ) -> Card:
     return Card(
         id=f"task-{number:04d}",
@@ -36,6 +39,7 @@ def card(
         depends_on=depends_on,
         run=run,
         ai_budget_usd=None,
+        type=card_type,
     )
 
 
@@ -193,3 +197,165 @@ def test_only_one_card_with_the_rest_for_dependencies() -> None:
     )
     assert [type(a).__name__ for a in actions] == ["Claim"]
     assert actions[0].card.id == "task-0002"
+
+
+def _routed_workflow() -> Workflow:
+    return workflow(
+        lane_work={
+            "skill": "amy-process",
+            "runner": "amy-worker",
+            "skills_by_type": {
+                "slack-amy": "amy-slack-intake",
+                "duty:*": {"skill": "amy-ritual"},
+                "inbox:email": {
+                    "skill": "amy-untrusted-triage",
+                    "runner": "amy-untrusted",
+                },
+            },
+        }
+    )
+
+
+def _routed_skills(name: str | None) -> bytes | None:
+    return {
+        None: b"",
+        "amy-process": b"Fallback process.\n",
+        "amy-slack-intake": b"Slack intake.\n",
+        "amy-ritual": b"Ritual duty.\n",
+        "amy-untrusted-triage": b"Untrusted triage.\n",
+    }.get(name)
+
+
+def test_served_lane_and_resolve_card_target_with_skills_by_type() -> None:
+    wf = _routed_workflow()
+    # Lane-level checks (no card_type) match any possible runner.
+    assert served_lane(wf, "work", ("amy-worker",)) is not None
+    assert served_lane(wf, "work", ("amy-untrusted",)) is not None
+    assert served_lane(wf, "work", ("other-runner",)) is None
+    assert served_lane(wf, "review", ("amy-worker",)) is None
+
+    # Card-level checks match only the card's resolved effective runner.
+    assert served_lane(wf, "work", ("amy-worker",), card_type="inbox:email") is None
+    assert (
+        served_lane(wf, "work", ("amy-untrusted",), card_type="inbox:email") is not None
+    )
+    assert served_lane(wf, "work", ("amy-untrusted",), card_type=None) is None
+    assert served_lane(wf, "work", ("amy-worker",), card_type=None) is not None
+
+    work_lane = wf.lanes["work"]
+    assert resolve_card_target(work_lane, "slack-amy", ("amy-worker",)) == (
+        "amy-slack-intake",
+        "amy-worker",
+    )
+    assert resolve_card_target(work_lane, "inbox:email", ("amy-worker",)) is None
+    assert resolve_card_target(work_lane, "inbox:email", ("amy-untrusted",)) == (
+        "amy-untrusted-triage",
+        "amy-untrusted",
+    )
+
+
+def test_plan_board_skills_by_type_routing_and_runner_filtering() -> None:
+    wf = _routed_workflow()
+    cards = [
+        card(1, card_type="slack-amy"),
+        card(2, card_type="duty:morning"),
+        card(3, card_type="inbox:email"),
+        card(4, card_type=None),
+    ]
+
+    # Dispatcher serving only amy-worker skips inbox:email completely.
+    worker_slots = Slots(10, {"amy-worker": 10})
+    worker_actions = plan_board(
+        "build",
+        wf,
+        cards,
+        view(profiles=("amy-worker",)),
+        worker_slots,
+        _routed_skills,
+    )
+    assert [
+        (a.card.id, a.skill_name, a.runner, a.skill)
+        for a in worker_actions
+        if isinstance(a, Claim)
+    ] == [
+        ("task-0001", "amy-slack-intake", "amy-worker", b"Slack intake.\n"),
+        ("task-0002", "amy-ritual", "amy-worker", b"Ritual duty.\n"),
+        ("task-0004", "amy-process", "amy-worker", b"Fallback process.\n"),
+    ]
+    assert [a.card.id for a in worker_actions] == [
+        "task-0001",
+        "task-0002",
+        "task-0004",
+    ]
+
+    # Dispatcher serving only amy-untrusted claims only inbox:email.
+    untrusted_slots = Slots(10, {"amy-untrusted": 10})
+    untrusted_actions = plan_board(
+        "build",
+        wf,
+        cards,
+        view(profiles=("amy-untrusted",)),
+        untrusted_slots,
+        _routed_skills,
+    )
+    assert len(untrusted_actions) == 1
+    claim = untrusted_actions[0]
+    assert isinstance(claim, Claim)
+    assert (claim.card.id, claim.skill_name, claim.runner, claim.skill) == (
+        "task-0003",
+        "amy-untrusted-triage",
+        "amy-untrusted",
+        b"Untrusted triage.\n",
+    )
+
+
+def test_plan_board_per_resolved_runner_slot_accounting_and_skip_details() -> None:
+    wf = _routed_workflow()
+    cards = [
+        card(1, card_type="slack-amy"),
+        card(2, card_type="duty:morning"),
+        card(3, card_type="inbox:email"),
+    ]
+    mixed_slots = Slots(4, {"amy-worker": 1, "amy-untrusted": 1})
+    actions = plan_board(
+        "build",
+        wf,
+        cards,
+        view(profiles=("amy-worker", "amy-untrusted")),
+        mixed_slots,
+        _routed_skills,
+    )
+    assert len(actions) == 3
+    a1, a2, a3 = actions
+    assert isinstance(a1, Claim) and (a1.card.id, a1.runner, a1.skill_name) == (
+        "task-0001",
+        "amy-worker",
+        "amy-slack-intake",
+    )
+    assert isinstance(a2, Skip) and (
+        a2.card.id,
+        a2.reason,
+        a2.runner,
+        a2.skill_name,
+    ) == ("task-0002", "no-slot", "amy-worker", "amy-ritual")
+    assert isinstance(a3, Claim) and (a3.card.id, a3.runner, a3.skill_name) == (
+        "task-0003",
+        "amy-untrusted",
+        "amy-untrusted-triage",
+    )
+
+    # Missing routed skill reports resolved skill_name and runner on Skip.
+    (missing,) = plan_board(
+        "build",
+        wf,
+        [card(1, card_type="slack-amy")],
+        view(profiles=("amy-worker",)),
+        Slots(4, {"amy-worker": 1}),
+        lambda name: b"ok" if name == "amy-process" else None,
+    )
+    assert isinstance(missing, Skip)
+    assert (missing.reason, missing.skill_name, missing.runner) == (
+        "skill-missing",
+        "amy-slack-intake",
+        "amy-worker",
+    )
