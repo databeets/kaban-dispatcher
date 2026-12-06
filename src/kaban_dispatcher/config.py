@@ -13,13 +13,18 @@ from urllib.parse import urlsplit
 
 from kaban_dispatcher.tokens import (
     PrivateFileError,
+    SecretRefError,
     TokenFileError,
+    expand_user_path,
     holds_token,
+    parse_secret_ref,
     read_private_file,
     read_token_file,
+    resolve_secret_ref,
 )
 
 DEFAULT_CONFIG_FILE = "kaban-dispatcher.toml"
+DEFAULT_SERVER_URL = "http://127.0.0.1:4180"
 PLACEHOLDERS = ("board", "card", "run", "lane", "run_dir", "skill_file")
 ADAPTERS = ("command", "claude", "antigravity", "opencode", "pi")
 EFFORTS = ("low", "medium", "high", "xhigh", "max")
@@ -104,6 +109,7 @@ class Timing:
 class Server:
     url: str
     token_file: Path | None
+    token_ref: str | None = None
 
     @property
     def base_url(self) -> str:
@@ -123,6 +129,7 @@ class Profile:
     output_limit: int
     env: Mapping[str, str]
     inherit_env: tuple[str, ...] = ()
+    reporter_token_ref: str | None = None
     adapter: str = "command"
     model: str | None = None
     effort: str | None = None
@@ -265,9 +272,15 @@ def fill_placeholders(text: str, values: Mapping[str, str]) -> str:
 class _Table:
     """One table of the file: typed reads with key paths, unknown keys refused."""
 
-    def __init__(self, data: Mapping[str, Any], path: str) -> None:
+    def __init__(
+        self,
+        data: Mapping[str, Any],
+        path: str,
+        env: Mapping[str, str] | None = None,
+    ) -> None:
         self.data = data
         self.path = path
+        self.env = env
         self.read: set[str] = set()
 
     def key(self, name: str) -> str:
@@ -347,7 +360,7 @@ class _Table:
             value = {}
         if not isinstance(value, dict):
             raise ConfigError(self.key(name), f"{self.key(name)}: must be a table")
-        return _Table(value, self.key(name))
+        return _Table(value, self.key(name), self.env)
 
     def path_value(
         self, name: str, base: Path, default: str | None = None
@@ -357,13 +370,18 @@ class _Table:
             text = default
         if text is None:
             return None
-        return _resolve_path(self.key(name), text, base)
+        return _resolve_path(self.key(name), text, base, self.env)
 
 
-def _resolve_path(key: str, text: str, base: Path) -> Path:
+def _resolve_path(
+    key: str, text: str, base: Path, env: Mapping[str, str] | None = None
+) -> Path:
     if text == "" or "\x00" in text:
         raise ConfigError(key, f"{key}: must be a path")
-    expanded = os.path.expanduser(text)
+    try:
+        expanded = expand_user_path(text, env)
+    except RuntimeError as error:
+        raise ConfigError(key, f"{key}: {error}") from None
     return Path(os.path.abspath(base / expanded))
 
 
@@ -440,10 +458,20 @@ def _boards(table: _Table) -> tuple[str, ...] | None:
     return tuple(value)
 
 
+def _validate_secret_ref(key: str, raw: str | None) -> str | None:
+    if raw is None:
+        return None
+    try:
+        parse_secret_ref(raw)
+    except SecretRefError as error:
+        raise ConfigError(key, f"{key}: {error}") from None
+    return raw
+
+
 def _server(table: _Table, base: Path) -> Server:
     url = table.string("url")
     if url is None:
-        url = "http://127.0.0.1:4100"
+        url = DEFAULT_SERVER_URL
     if not _is_server_url(url):
         raise ConfigError(
             table.key("url"),
@@ -451,8 +479,13 @@ def _server(table: _Table, base: Path) -> Server:
             "port, with no path, query, fragment or user name",
         )
     token_file = table.path_value("token_file", base)
+    raw_ref = table.string("token_ref")
+    if token_file is not None and raw_ref is not None:
+        key = table.key("token_ref")
+        raise ConfigError(key, f"{key}: cannot be set together with token_file")
+    token_ref = _validate_secret_ref(table.key("token_ref"), raw_ref)
     table.refuse_unknown()
-    return Server(url=url, token_file=token_file)
+    return Server(url=url, token_file=token_file, token_ref=token_ref)
 
 
 def _is_server_url(url: str) -> bool:
@@ -691,6 +724,15 @@ def _profile(name: str, table: _Table, actor: str, base: Path) -> Profile:
         key = table.key("reporter")
         raise ConfigError(key, f"{key}: must differ from actor")
     reporter_token_file = table.path_value("reporter_token_file", base)
+    raw_reporter_ref = table.string("reporter_token_ref")
+    if reporter_token_file is not None and raw_reporter_ref is not None:
+        key = table.key("reporter_token_ref")
+        raise ConfigError(
+            key, f"{key}: cannot be set together with reporter_token_file"
+        )
+    reporter_token_ref = _validate_secret_ref(
+        table.key("reporter_token_ref"), raw_reporter_ref
+    )
     workdir = table.path_value("workdir", base)
     timeout = table.number("timeout", 3600, 0.1, 604_800)
     max_parallel = table.integer("max_parallel", 1, 1, 64)
@@ -802,6 +844,7 @@ def _profile(name: str, table: _Table, actor: str, base: Path) -> Profile:
         command=command,
         reporter=reporter,
         reporter_token_file=reporter_token_file,
+        reporter_token_ref=reporter_token_ref,
         workdir=workdir,
         timeout=timeout,
         max_parallel=max_parallel,
@@ -864,7 +907,7 @@ def _skills_dirs(table: _Table, base: Path) -> tuple[tuple[Path, ...], bool]:
             item_key = key_path("skills_dirs", index)
             if not isinstance(item, str):
                 raise ConfigError(item_key, f"{item_key}: must be a string")
-            dirs.append(_resolve_path(item_key, item, base))
+            dirs.append(_resolve_path(item_key, item, base, table.env))
         return tuple(dirs), True
     table.get("skills_dirs")
     skills_dir = table.path_value("skills_dir", base, "skills")
@@ -894,10 +937,124 @@ def _check_folders(settings: Settings, *, used_skills_dirs: bool = False) -> Non
                 raise ConfigError(key, f"{key}: {repo_path} is not an existing folder")
 
 
-def _read_tokens(settings: Settings) -> Secrets:
-    uses_token = settings.server.token_file is not None or any(
-        profile.reporter_token_file is not None
-        for profile in settings.profiles.values()
+def databeets_config_dir(env: Mapping[str, str] | None = None) -> Path | None:
+    """Databeets shared config directory from `$XDG_CONFIG_HOME` or `$HOME`."""
+    environ = os.environ if env is None else env
+    xdg_config_home = environ.get("XDG_CONFIG_HOME")
+    if xdg_config_home:
+        return expand_user_path(xdg_config_home, environ) / "databeets"
+    home = environ.get("HOME")
+    if home:
+        return Path(home) / ".config" / "databeets"
+    return None
+
+
+def _shared_url_from_mapping(shared: Mapping[str, Any]) -> Any:
+    if "url" in shared:
+        return shared["url"]
+    client = shared.get("client")
+    if isinstance(client, Mapping) and "url" in client:
+        return client["url"]
+    return None
+
+
+def _read_shared_config(path: Path) -> dict[str, Any] | None:
+    try:
+        if not path.is_file():
+            return None
+        raw = path.read_bytes()
+        if len(raw) > _MAX_CONFIG_BYTES:
+            return None
+        parsed = tomllib.loads(raw.decode("utf-8"))
+    except OSError, UnicodeDecodeError, tomllib.TOMLDecodeError:
+        return None
+    return parsed if isinstance(parsed, dict) else None
+
+
+def has_dispatcher_table(path: Path) -> bool:
+    """Whether `path` is a readable TOML file with a `[dispatcher]` table."""
+    parsed = _read_shared_config(path)
+    return parsed is not None and isinstance(parsed.get("dispatcher"), dict)
+
+
+def _apply_default_server_url(data: dict[str, Any], default_url: Any) -> dict[str, Any]:
+    server_val = data.get("server")
+    if server_val is None:
+        updated = dict(data)
+        updated["server"] = {"url": default_url}
+        return updated
+    if isinstance(server_val, dict) and "url" not in server_val:
+        updated = dict(data)
+        updated["server"] = {"url": default_url, **server_val}
+        return updated
+    return data
+
+
+def _inherited_url_for_dedicated(config_file: Path, environ: Mapping[str, str]) -> Any:
+    candidates: list[Path] = []
+    explicit_shared = environ.get("DATABEETS_CONFIG")
+    if explicit_shared:
+        candidates.append(expand_user_path(explicit_shared, environ))
+    if config_file.name != "config.toml":
+        candidates.append(config_file.parent / "config.toml")
+    config_dir = databeets_config_dir(environ)
+    if config_dir is not None:
+        candidates.append(config_dir / "config.toml")
+
+    seen: set[Path] = set()
+    for candidate in candidates:
+        resolved = Path(os.path.abspath(candidate))
+        if resolved == config_file or resolved in seen:
+            continue
+        seen.add(resolved)
+        shared = _read_shared_config(resolved)
+        if shared is not None:
+            found = _shared_url_from_mapping(shared)
+            if found is not None:
+                return found
+    return None
+
+
+def _prepare_dispatcher_data(
+    data: dict[str, Any], config_file: Path, environ: Mapping[str, str]
+) -> dict[str, Any]:
+    if "dispatcher" in data:
+        dispatcher_section = data["dispatcher"]
+        if isinstance(dispatcher_section, dict):
+            extracted = dict(dispatcher_section)
+            inherited_url = _shared_url_from_mapping(data)
+            if inherited_url is not None:
+                extracted = _apply_default_server_url(extracted, inherited_url)
+            if (
+                "skills" in data
+                and data["skills"] is not None
+                and "skills_dir" not in extracted
+                and "skills_dirs" not in extracted
+            ):
+                extracted["skills_dirs"] = data["skills"]
+            return extracted
+        if config_file.name == "config.toml":
+            raise ConfigError("dispatcher", "dispatcher: must be a table")
+
+    server_val = data.get("server")
+    if server_val is None or (isinstance(server_val, dict) and "url" not in server_val):
+        inherited_url = _inherited_url_for_dedicated(config_file, environ)
+        if inherited_url is not None:
+            return _apply_default_server_url(data, inherited_url)
+    return data
+
+
+def _read_tokens(
+    settings: Settings, *, env: Mapping[str, str] | None = None
+) -> Secrets:
+    uses_token = (
+        settings.server.token_file is not None
+        or settings.server.token_ref is not None
+        or any(
+            profile.reporter_token_file is not None
+            or profile.reporter_token_ref is not None
+            for profile in settings.profiles.values()
+        )
     )
     if uses_token:
         split = urlsplit(settings.server.url)
@@ -910,17 +1067,37 @@ def _read_tokens(settings: Settings) -> Secrets:
                 "server.url: tokens are sent over plain http:// only to 127.0.0.1 "
                 "or localhost",
             )
-    dispatcher_token = None
+    dispatcher_token: str | None = None
+    dispatcher_source = "server.token_file"
     if settings.server.token_file is not None:
         dispatcher_token = _token("server.token_file", settings.server.token_file)
+    elif settings.server.token_ref is not None:
+        dispatcher_source = "server.token_ref"
+        dispatcher_token = _token_ref(
+            "server.token_ref",
+            settings.server.token_ref,
+            settings.config_dir,
+            env=env,
+        )
     reporter_tokens: dict[str, str] = {}
     for profile in settings.profiles.values():
-        if profile.reporter_token_file is None:
+        if profile.reporter_token_file is not None:
+            key = f"profiles.{profile.name}.reporter_token_file"
+            token = _token(key, profile.reporter_token_file)
+        elif profile.reporter_token_ref is not None:
+            key = f"profiles.{profile.name}.reporter_token_ref"
+            token = _token_ref(
+                key,
+                profile.reporter_token_ref,
+                settings.config_dir,
+                env=env,
+            )
+        else:
             continue
-        key = f"profiles.{profile.name}.reporter_token_file"
-        token = _token(key, profile.reporter_token_file)
         if token == dispatcher_token:
-            raise ConfigError(key, f"{key}: holds the same token as server.token_file")
+            raise ConfigError(
+                key, f"{key}: holds the same token as {dispatcher_source}"
+            )
         reporter_tokens[profile.name] = token
     return Secrets(dispatcher_token=dispatcher_token, reporter_tokens=reporter_tokens)
 
@@ -932,13 +1109,30 @@ def _token(key: str, path: Path) -> str:
         raise ConfigError(key, f"{key}: {error}") from None
 
 
-def load_config(path: Path) -> tuple[Settings, Secrets]:
+def _token_ref(
+    key: str,
+    ref: str,
+    base: Path,
+    *,
+    env: Mapping[str, str] | None = None,
+) -> str:
+    try:
+        return resolve_secret_ref(ref, base=base, env=env)
+    except SecretRefError as error:
+        raise ConfigError(key, f"{key}: {error}") from None
+
+
+def load_config(
+    path: Path, *, env: Mapping[str, str] | None = None
+) -> tuple[Settings, Secrets]:
     """Read and validate the configuration file; raise `ConfigError` on any error."""
+    environ = os.environ if env is None else env
     config_file = Path(os.path.abspath(path))
-    data = _parse_file(config_file)
-    _scan_for_tokens(data, "")
+    raw_data = _parse_file(config_file)
+    _scan_for_tokens(raw_data, "")
+    data = _prepare_dispatcher_data(raw_data, config_file, environ)
     base = config_file.parent
-    top = _Table(data, "")
+    top = _Table(data, "", environ)
     actor = _actor(top, "actor")
     boards = _boards(top)
     state_dir = top.path_value("state_dir", base, "state")
@@ -963,7 +1157,7 @@ def load_config(path: Path) -> tuple[Settings, Secrets]:
         profiles=profiles,
     )
     _check_folders(settings, used_skills_dirs=used_skills_dirs)
-    secrets = _read_tokens(settings)
+    secrets = _read_tokens(settings, env=environ)
     return settings, secrets
 
 
@@ -997,6 +1191,8 @@ def _profile_json(profile: Profile) -> dict[str, Any]:
         "env": dict.fromkeys(profile.env, "***"),
         "inherit_env": list(profile.inherit_env),
     }
+    if profile.reporter_token_ref is not None:
+        data["reporter_token_ref"] = profile.reporter_token_ref
     if profile.adapter == "claude":
         data.update(
             {
@@ -1067,6 +1263,12 @@ def _profile_json(profile: Profile) -> dict[str, Any]:
 
 def settings_json(settings: Settings) -> dict[str, Any]:
     """The settings in effect, every default filled in, token files as paths."""
+    server_json: dict[str, Any] = {
+        "url": settings.server.url,
+        "token_file": _path_text(settings.server.token_file),
+    }
+    if settings.server.token_ref is not None:
+        server_json["token_ref"] = settings.server.token_ref
     return {
         "actor": settings.actor,
         "boards": None if settings.boards is None else list(settings.boards),
@@ -1075,10 +1277,7 @@ def settings_json(settings: Settings) -> dict[str, Any]:
         "skills_dirs": [str(path) for path in settings.skills_dirs],
         "max_runs": settings.max_runs,
         "log_file": _path_text(settings.log_file),
-        "server": {
-            "url": settings.server.url,
-            "token_file": _path_text(settings.server.token_file),
-        },
+        "server": server_json,
         "timing": {name: getattr(settings.timing, name) for name in _TIMING_RANGES},
         "profiles": {
             name: _profile_json(profile) for name, profile in settings.profiles.items()

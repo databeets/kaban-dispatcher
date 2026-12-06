@@ -185,6 +185,7 @@ def test_environment(tmp_path: Path) -> None:
         "CLOUD_SECRET": "s",
         "KABAN_TOKEN_FILE": "/nowhere",
         "KABAN_PORT": "1",
+        "KABAN_NO_CONFIG": "0",
         "HARNESS_MODE": "outer",
     }
     ctx = context(
@@ -213,6 +214,7 @@ def test_environment(tmp_path: Path) -> None:
         "KABAN_LANE_REVISION": "2",
         "KABAN_RUNNER": "stand-in",
         "KABAN_ACTOR": "agent:stand-in",
+        "KABAN_NO_CONFIG": "1",
         "KABAN_TOKEN": token,
         "KABAN_SKILL": "do-work",
         "KABAN_SKILL_FILE": str(tmp_path / "run" / "skill.md"),
@@ -223,6 +225,7 @@ def test_environment(tmp_path: Path) -> None:
 
 def test_unset_without_values(tmp_path: Path) -> None:
     env = command_env({}, context(tmp_path, skill_name=None))
+    assert env["KABAN_NO_CONFIG"] == "1"
     for name in ("KABAN_TOKEN", "KABAN_SKILL", "KABAN_BUDGET_USD"):
         assert name not in env
 

@@ -7,20 +7,29 @@ import socket
 import subprocess
 from pathlib import Path
 
+from kaban_dispatcher.cli import default_config_path, parse_args
 from tests.conftest import Folder, program, wait_for
 from tests.fake_kaban import FakeKaban
 
 
 def run(
-    args: list[str], cwd: Path, timeout: float = 10
+    args: list[str],
+    cwd: Path,
+    timeout: float = 10,
+    env: dict[str, str] | None = None,
 ) -> subprocess.CompletedProcess[str]:
-    env = {
-        key: value for key, value in os.environ.items() if not key.startswith("KABAN_")
+    clean_env = {
+        key: value
+        for key, value in os.environ.items()
+        if not key.startswith("KABAN_") and key != "DATABEETS_CONFIG"
     }
+    clean_env["XDG_CONFIG_HOME"] = str(cwd / ".empty-xdg-config")
+    if env is not None:
+        clean_env.update(env)
     return subprocess.run(
         program() + args,
         cwd=cwd,
-        env=env,
+        env=clean_env,
         capture_output=True,
         text=True,
         timeout=timeout,
@@ -45,7 +54,15 @@ def free_port() -> int:
 def test_help(tmp_path: Path) -> None:
     done = run(["--help"], tmp_path)
     assert done.returncode == 0
-    for text in ("--config", "--check", "--version", "kaban-dispatcher.toml"):
+    for text in (
+        "--config",
+        "--check",
+        "--version",
+        "KABAN_DISPATCHER_CONFIG",
+        "~/.config/databeets/dispatcher.toml",
+        "~/.config/databeets/config.toml",
+        "kaban-dispatcher.toml",
+    ):
         assert text in done.stdout
     assert done.stderr == ""
     assert list(tmp_path.iterdir()) == []
@@ -136,3 +153,174 @@ def test_default_file_name(build: FakeKaban, folder: Folder) -> None:
     program.wait_line("sweep.finished")
     card = build.card_in("build", "work")
     wait_for(lambda: build.runs("build", card), timeout=3)
+
+
+def test_default_config_resolution_precedence(tmp_path: Path) -> None:
+    fake_home = tmp_path / "home"
+    xdg_dir = tmp_path / "xdg"
+    home_databeets = fake_home / ".config" / "databeets"
+    xdg_databeets = xdg_dir / "databeets"
+    home_databeets.mkdir(parents=True)
+    xdg_databeets.mkdir(parents=True)
+
+    # 4. Fallback to CWD kaban-dispatcher.toml when nothing exists.
+    assert default_config_path({"HOME": str(fake_home)}) == Path(
+        "kaban-dispatcher.toml"
+    )
+
+    # 3b. $HOME/.config/databeets/config.toml WITHOUT [dispatcher] is skipped.
+    home_shared = home_databeets / "config.toml"
+    home_shared.write_text('url = "http://127.0.0.1:4180"\n')
+    assert default_config_path({"HOME": str(fake_home)}) == Path(
+        "kaban-dispatcher.toml"
+    )
+
+    # 3a. $HOME/.config/databeets/config.toml WITH [dispatcher] is selected.
+    home_shared.write_text('[dispatcher]\nactor = "dispatcher"\n')
+    assert default_config_path({"HOME": str(fake_home)}) == home_shared
+
+    # XDG_CONFIG_HOME overrides HOME for config.toml and dispatcher.toml.
+    xdg_shared = xdg_databeets / "config.toml"
+    xdg_shared.write_text('[dispatcher]\nactor = "dispatcher"\n')
+    assert (
+        default_config_path({"HOME": str(fake_home), "XDG_CONFIG_HOME": str(xdg_dir)})
+        == xdg_shared
+    )
+
+    # 2. dispatcher.toml overrides shared config.toml.
+    home_disp = home_databeets / "dispatcher.toml"
+    home_disp.write_text('actor = "dispatcher"\n')
+    assert default_config_path({"HOME": str(fake_home)}) == home_disp
+
+    xdg_disp = xdg_databeets / "dispatcher.toml"
+    xdg_disp.write_text('actor = "dispatcher"\n')
+    assert (
+        default_config_path({"HOME": str(fake_home), "XDG_CONFIG_HOME": str(xdg_dir)})
+        == xdg_disp
+    )
+
+    # 1. KABAN_DISPATCHER_CONFIG overrides everything (with ~ expansion); empty ignored.
+    assert (
+        default_config_path(
+            {
+                "HOME": str(fake_home),
+                "XDG_CONFIG_HOME": str(xdg_dir),
+                "KABAN_DISPATCHER_CONFIG": "",
+            }
+        )
+        == xdg_disp
+    )
+    assert default_config_path(
+        {
+            "HOME": str(fake_home),
+            "XDG_CONFIG_HOME": str(xdg_dir),
+            "KABAN_DISPATCHER_CONFIG": "~/custom.toml",
+        }
+    ) == (fake_home / "custom.toml")
+
+    # 0. Explicit --config overrides KABAN_DISPATCHER_CONFIG.
+    args = parse_args(
+        ["--config", "~/explicit.toml"],
+        env={
+            "HOME": str(fake_home),
+            "XDG_CONFIG_HOME": str(xdg_dir),
+            "KABAN_DISPATCHER_CONFIG": "~/custom.toml",
+        },
+    )
+    assert args.config == fake_home / "explicit.toml"
+
+
+def test_env_and_xdg_config_dispatch_end_to_end(
+    build: FakeKaban, folder: Folder
+) -> None:
+    # KABAN_DISPATCHER_CONFIG selects a custom path and runs without --config.
+    custom = folder.config(name="custom-disp.toml")
+    prog1 = folder.run(
+        config=None,
+        env={"KABAN_DISPATCHER_CONFIG": str(custom)},
+        name="from-env",
+    )
+    prog1.wait_line("sweep.finished")
+    prog1.signal()
+    assert prog1.wait() == 0
+
+    # $XDG_CONFIG_HOME/databeets/dispatcher.toml runs without --config.
+    xdg = folder.path / "xdg"
+    databeets = xdg / "databeets"
+    databeets.mkdir(parents=True)
+    xdg_disp = databeets / "dispatcher.toml"
+    xdg_disp.write_text((folder.path / "custom-disp.toml").read_text())
+    # Copy skills beside xdg_disp since relative skills_dir resolves from config file.
+    (databeets / "skills").mkdir()
+    (databeets / "skills" / "do-work.md").write_text("Do the work.\n")
+    prog2 = folder.run(
+        config=None,
+        env={"XDG_CONFIG_HOME": str(xdg)},
+        name="from-xdg-dispatcher",
+    )
+    prog2.wait_line("sweep.finished")
+    prog2.signal()
+    assert prog2.wait() == 0
+
+
+def test_shared_config_toml_discovered_and_claims_card(
+    build: FakeKaban, folder: Folder
+) -> None:
+    xdg = folder.path / "xdg"
+    databeets = xdg / "databeets"
+    databeets.mkdir(parents=True)
+    shared = databeets / "config.toml"
+    shared.write_text(
+        f'url = "{build.url}"\n'
+        f'skills = ["{folder.path / "skills"}"]\n'
+        "[server]\n"
+        "port = 4180\n"
+        "[agents]\n"
+        'harness = "claude"\n'
+        "[dispatcher]\n"
+        'actor = "dispatcher"\n'
+        f'state_dir = "{folder.path / "shared-state"}"\n'
+        "[dispatcher.timing]\n"
+        "sweep_interval = 1\n"
+        "start_timeout = 5\n"
+        "[dispatcher.profiles.stand-in]\n"
+        f'command = ["{folder.standin.path}", "{{card}}", "{{run}}"]\n'
+        'reporter = "agent:stand-in"\n'
+        "timeout = 20\n"
+        f'env = {{ STANDIN_DIR = "{folder.standin.record}", STANDIN_PLAN = "sleep" }}\n'
+    )
+    shared.chmod(0o600)
+    program = folder.run(
+        config=None,
+        env={"XDG_CONFIG_HOME": str(xdg)},
+        name="from-shared-config",
+    )
+    program.wait_line("sweep.finished")
+    card = build.card_in("build", "work")
+    wait_for(lambda: build.runs("build", card), timeout=3)
+    assert build.runs("build", card)[0]["claimed_by"] == "dispatcher"
+    program.signal()
+    assert program.wait() == 0
+
+
+def test_shared_config_without_dispatcher_falls_back_to_cwd_and_inherits_url(
+    build: FakeKaban, folder: Folder
+) -> None:
+    xdg = folder.path / "xdg"
+    databeets = xdg / "databeets"
+    databeets.mkdir(parents=True)
+    (databeets / "config.toml").write_text(f'url = "{build.url}"\n')
+    # Legacy CWD kaban-dispatcher.toml omits server.url and inherits build.url.
+    cfg = folder.config(name="kaban-dispatcher.toml", server={})
+    assert "url" not in cfg.read_text()
+    program = folder.run(
+        config=None,
+        env={"XDG_CONFIG_HOME": str(xdg)},
+        name="fallback-cwd",
+    )
+    program.wait_line("sweep.finished")
+    card = build.card_in("build", "work")
+    wait_for(lambda: build.runs("build", card), timeout=3)
+    assert build.runs("build", card)[0]["claimed_by"] == "dispatcher"
+    program.signal()
+    assert program.wait() == 0

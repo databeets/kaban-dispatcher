@@ -76,6 +76,7 @@ def command_env(base: Mapping[str, str], ctx: RunContext) -> dict[str, str]:
             "KABAN_LANE_REVISION": str(ctx.lane_revision),
             "KABAN_RUNNER": ctx.profile.name,
             "KABAN_ACTOR": ctx.profile.reporter,
+            "KABAN_NO_CONFIG": "1",
             "KABAN_SKILL_FILE": str(ctx.skill_file),
             "KABAN_RUN_DIR": str(ctx.run_dir),
         }

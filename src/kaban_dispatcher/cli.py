@@ -6,6 +6,7 @@ import os
 import signal
 import threading
 import time
+from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -19,6 +20,8 @@ from kaban_dispatcher.config import (
     ConfigError,
     Secrets,
     Settings,
+    databeets_config_dir,
+    has_dispatcher_table,
     load_config,
     prepare_state_dir,
     settings_json,
@@ -27,6 +30,7 @@ from kaban_dispatcher.dispatch import Dispatcher
 from kaban_dispatcher.log import Log
 from kaban_dispatcher.services import Services, StopState
 from kaban_dispatcher.start import check_identity, reach_server
+from kaban_dispatcher.tokens import expand_user_path
 
 USAGE = f"""\
 Usage: kaban-dispatcher [--config <file>] [--check]
@@ -38,8 +42,13 @@ agent lane whose runner is one of its profiles, starts the profile's command,
 and makes the move the board's workflow names for the outcome reported.
 
 Options:
-  --config <file>  the configuration file; default: {DEFAULT_CONFIG_FILE} in the
-                   working directory. Also written --config=<file>.
+  --config <file>  the configuration file. Also written --config=<file>.
+                   Without --config: $KABAN_DISPATCHER_CONFIG if set, else
+                   ~/.config/databeets/dispatcher.toml (or
+                   $XDG_CONFIG_HOME/databeets/dispatcher.toml) if it exists,
+                   else ~/.config/databeets/config.toml (or $XDG_CONFIG_HOME)
+                   if it exists with a [dispatcher] table, else
+                   {DEFAULT_CONFIG_FILE} in the working directory.
   --check          check the configuration and what the server shows, change
                    nothing, and exit
   --help           show this text and exit
@@ -63,7 +72,24 @@ class Args:
     version: bool = False
 
 
-def parse_args(argv: list[str]) -> Args:
+def default_config_path(env: Mapping[str, str] | None = None) -> Path:
+    """Resolve the default configuration file path when `--config` is omitted."""
+    environ = os.environ if env is None else env
+    configured = environ.get("KABAN_DISPATCHER_CONFIG")
+    if configured:
+        return expand_user_path(configured, environ)
+    config_dir = databeets_config_dir(environ)
+    if config_dir is not None:
+        dispatcher_toml = config_dir / "dispatcher.toml"
+        if dispatcher_toml.exists():
+            return dispatcher_toml
+        shared_toml = config_dir / "config.toml"
+        if has_dispatcher_table(shared_toml):
+            return shared_toml
+    return Path(DEFAULT_CONFIG_FILE)
+
+
+def parse_args(argv: list[str], env: Mapping[str, str] | None = None) -> Args:
     config: str | None = None
     check = False
     if argv in (["--help"], ["--version"]):
@@ -98,7 +124,13 @@ def parse_args(argv: list[str]) -> Args:
         else:
             raise UsageError(f"unexpected argument {arg}")
         index += 1
-    return Args(Path(config or DEFAULT_CONFIG_FILE), check=check)
+    environ = os.environ if env is None else env
+    resolved = (
+        expand_user_path(config, environ)
+        if config is not None
+        else default_config_path(environ)
+    )
+    return Args(resolved, check=check)
 
 
 def _load(args: Args, log: Log) -> tuple[Settings, Secrets, Adapter]:
@@ -203,7 +235,12 @@ def _services(
         stop.token_refused = True
         if log.once("token.refused"):
             if secrets.dispatcher_token is None:
-                message = "the server wants a token and server.token_file is not set"
+                message = (
+                    "the server wants a token and neither server.token_file "
+                    "nor server.token_ref is set"
+                )
+            elif settings.server.token_ref is not None:
+                message = "the server refused the token read from server.token_ref"
             else:
                 message = "the server refused the token read from server.token_file"
             log.emit("token.refused", message, method=method, path=path)

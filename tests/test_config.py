@@ -2,6 +2,7 @@
 
 import os
 import stat
+import subprocess
 import sys
 from pathlib import Path
 from typing import Any
@@ -100,8 +101,9 @@ def test_defaults(tmp_path: Path) -> None:
     assert settings.skills_dirs == (tmp_path / "skills",)
     assert settings.max_runs == 4
     assert settings.log_file is None
-    assert settings.server.url == "http://127.0.0.1:4100"
+    assert settings.server.url == "http://127.0.0.1:4180"
     assert settings.server.token_file is None
+    assert settings.server.token_ref is None
     for name, (default, _low, _high) in TIMING.items():
         assert getattr(settings.timing, name) == default
     profile = settings.profiles["stand-in"]
@@ -111,6 +113,7 @@ def test_defaults(tmp_path: Path) -> None:
         1_048_576,
     )
     assert profile.workdir is None and profile.reporter_token_file is None
+    assert profile.reporter_token_ref is None
     assert dict(profile.env) == {}
     assert secrets.dispatcher_token is None
 
@@ -237,6 +240,7 @@ def test_default_eta_seconds_invalid(tmp_path: Path, value: Any) -> None:
         ({"output_limit": 100}, "profiles.stand-in.output_limit"),
         ({"output_limit": 1_073_741_825}, "profiles.stand-in.output_limit"),
         ({"env": {"KABAN_ACTOR": "owner"}}, "profiles.stand-in.env.KABAN_ACTOR"),
+        ({"env": {"KABAN_NO_CONFIG": "0"}}, "profiles.stand-in.env.KABAN_NO_CONFIG"),
         ({"env": {"1BAD": "x"}}, "profiles.stand-in.env.1BAD"),
         ({"env": {"GOOD": 1}}, "profiles.stand-in.env.GOOD"),
         ({"env": {"GOOD": "a\u0000"}}, "profiles.stand-in.env.GOOD"),
@@ -372,6 +376,37 @@ def test_skills_dirs_valid_and_tilde_expansion(
     single, _ = load_config(write(folder, base(skills_dir="~/work-skills")))
     assert single.skills_dir == fake_home / "work-skills"
     assert single.skills_dirs == (fake_home / "work-skills",)
+
+
+def test_tilde_expansion_for_state_dir_and_log_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fake_home = tmp_path / "home"
+    (fake_home / ".config" / "databeets" / "skills").mkdir(parents=True)
+    monkeypatch.setenv("HOME", str(fake_home))
+    cfg = write(
+        tmp_path,
+        base(
+            skills_dirs=["~/.config/databeets/skills"],
+            state_dir="~/.local/share/databeets/dispatcher",
+            log_file="~/.local/state/databeets/logs/kaban-dispatcher.log",
+        ),
+    )
+    settings, _ = load_config(cfg)
+    assert settings.skills_dirs == (fake_home / ".config" / "databeets" / "skills",)
+    assert (
+        settings.state_dir
+        == fake_home / ".local" / "share" / "databeets" / "dispatcher"
+    )
+    assert (
+        settings.log_file
+        == fake_home
+        / ".local"
+        / "state"
+        / "databeets"
+        / "logs"
+        / "kaban-dispatcher.log"
+    )
 
 
 def test_skills_dir_and_skills_dirs_both_set_refused(tmp_path: Path) -> None:
@@ -626,6 +661,7 @@ def test_settings_hide_env_values(tmp_path: Path) -> None:
     ("value", "key"),
     [
         (["KABAN_TOKEN"], "profiles.stand-in.inherit_env[0]"),
+        (["KABAN_NO_CONFIG"], "profiles.stand-in.inherit_env[0]"),
         (["OK", "1BAD"], "profiles.stand-in.inherit_env[1]"),
         ("SSH_AUTH_SOCK", "profiles.stand-in.inherit_env"),
     ],
@@ -752,3 +788,292 @@ def test_pi_profile_keys_and_cross_adapter_guard(tmp_path: Path) -> None:
         },
     }
     assert refused(tmp_path, no_model).key == "profiles.pi-dev.provider"
+
+
+# -- secret_ref (token_ref / reporter_token_ref) ------------------------------
+
+
+def test_token_ref_env_file_and_keychain(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    d_tok = make_token()
+    r_tok = make_token()
+    fake_home = tmp_path / "home"
+    (fake_home / "sec").mkdir(parents=True)
+    (fake_home / "sec" / "r.token").write_text(r_tok + "\n")
+
+    cfg = write(
+        tmp_path,
+        {
+            **base(server={"token_ref": "env:DISPATCHER_TOK"}),
+            "profiles": {
+                "stand-in": {
+                    "command": [sys.executable, "{card}", "{run}"],
+                    "reporter": "agent:stand-in",
+                    "reporter_token_ref": "file:~/sec/r.token",
+                }
+            },
+        },
+    )
+    settings, secrets = load_config(
+        cfg, env={"HOME": str(fake_home), "DISPATCHER_TOK": d_tok}
+    )
+    assert settings.server.token_file is None
+    assert settings.server.token_ref == "env:DISPATCHER_TOK"
+    assert settings.profiles["stand-in"].reporter_token_file is None
+    assert settings.profiles["stand-in"].reporter_token_ref == "file:~/sec/r.token"
+    assert secrets.dispatcher_token == d_tok
+    assert secrets.reporter_tokens["stand-in"] == r_tok
+    serialized = settings_json(settings)
+    assert serialized["server"]["token_ref"] == "env:DISPATCHER_TOK"
+    assert (
+        serialized["profiles"]["stand-in"]["reporter_token_ref"] == "file:~/sec/r.token"
+    )
+    assert d_tok not in repr(serialized)
+    assert r_tok not in repr(serialized)
+
+    # Keychain ref (mocked subprocess.run, never touches real Keychain).
+    monkeypatch.setattr(sys, "platform", "darwin")
+    kc_d = make_token()
+    kc_r = make_token()
+
+    def fake_run(
+        cmd: list[str], **_kwargs: object
+    ) -> subprocess.CompletedProcess[bytes]:
+        acct = cmd[cmd.index("-a") + 1]
+        val = kc_d if acct == "dispatcher" else kc_r
+        return subprocess.CompletedProcess(
+            cmd, 0, stdout=(val + "\n").encode(), stderr=b""
+        )
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    kc_cfg = write(
+        tmp_path,
+        {
+            **base(server={"token_ref": "keychain:databeets.kaban/dispatcher"}),
+            "profiles": {
+                "stand-in": {
+                    "command": [sys.executable, "{card}", "{run}"],
+                    "reporter": "agent:stand-in",
+                    "reporter_token_ref": "keychain:databeets.kaban/agent:stand-in",
+                }
+            },
+        },
+        name="kc.toml",
+    )
+    _, kc_secrets = load_config(kc_cfg)
+    assert kc_secrets.dispatcher_token == kc_d
+    assert kc_secrets.reporter_tokens["stand-in"] == kc_r
+
+
+def test_token_ref_non_macos_and_keychain_missing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cfg = write(tmp_path, base(server={"token_ref": "keychain:databeets.kaban/disp"}))
+    monkeypatch.setattr(sys, "platform", "linux")
+    with pytest.raises(ConfigError) as non_mac:
+        load_config(cfg)
+    assert non_mac.value.key == "server.token_ref"
+    assert (
+        "keychain: token_ref is only supported on macOS; use file: or env: instead"
+        in non_mac.value.message
+    )
+
+    monkeypatch.setattr(sys, "platform", "darwin")
+
+    def missing_run(
+        cmd: list[str], **_kwargs: object
+    ) -> subprocess.CompletedProcess[bytes]:
+        return subprocess.CompletedProcess(cmd, 44, stdout=b"", stderr=b"not found")
+
+    monkeypatch.setattr(subprocess, "run", missing_run)
+    with pytest.raises(ConfigError) as not_found:
+        load_config(cfg)
+    assert not_found.value.key == "server.token_ref"
+    assert "not found" in not_found.value.message
+
+
+def test_token_ref_mutual_exclusivity_permissions_http_and_equality(
+    tmp_path: Path,
+) -> None:
+    tok = make_token()
+    (tmp_path / "d.token").write_text(tok)
+    (tmp_path / "r.token").write_text(tok)
+
+    # Mutual exclusivity on server and profile.
+    err_srv = refused(
+        tmp_path, base(server={"token_file": "d.token", "token_ref": "env:D_TOK"})
+    )
+    assert err_srv.key == "server.token_ref"
+
+    err_prof = refused(
+        tmp_path,
+        profile_with(reporter_token_file="r.token", reporter_token_ref="env:R_TOK"),
+    )
+    assert err_prof.key == "profiles.stand-in.reporter_token_ref"
+
+    # file: ref still enforces 0600 permissions.
+    (tmp_path / "d.token").chmod(0o644)
+    err_perm = refused(tmp_path, base(server={"token_ref": "file:d.token"}))
+    assert err_perm.key == "server.token_ref"
+    assert "group or others" in err_perm.message
+    (tmp_path / "d.token").chmod(0o600)
+
+    # Plain HTTP to non-loopback rejected for server.token_ref and reporter_token_ref.
+    err_http_srv = refused(
+        tmp_path,
+        base(server={"url": "http://kaban.example:4180", "token_ref": "env:D_TOK"}),
+    )
+    assert err_http_srv.key == "server.url"
+
+    err_http_prof = refused(
+        tmp_path,
+        {
+            **base(server={"url": "http://[::1]:4180"}),
+            "profiles": {
+                "stand-in": {
+                    "command": [sys.executable, "{card}", "{run}"],
+                    "reporter": "agent:stand-in",
+                    "reporter_token_ref": "env:R_TOK",
+                }
+            },
+        },
+    )
+    assert err_http_prof.key == "server.url"
+
+    # reporter_token != dispatcher_token enforced across *_file and *_ref.
+    cfg_same = write(
+        tmp_path,
+        {
+            **base(server={"token_ref": "env:D_TOK"}),
+            "profiles": {
+                "stand-in": {
+                    "command": [sys.executable, "{card}", "{run}"],
+                    "reporter": "agent:stand-in",
+                    "reporter_token_file": "r.token",
+                }
+            },
+        },
+    )
+    with pytest.raises(ConfigError) as same_err:
+        load_config(cfg_same, env={"D_TOK": tok})
+    assert same_err.value.key == "profiles.stand-in.reporter_token_file"
+    assert "server.token_ref" in same_err.value.message
+    assert tok not in same_err.value.message
+
+    cfg_same2 = write(
+        tmp_path,
+        {
+            **base(server={"token_file": "d.token"}),
+            "profiles": {
+                "stand-in": {
+                    "command": [sys.executable, "{card}", "{run}"],
+                    "reporter": "agent:stand-in",
+                    "reporter_token_ref": "env:R_TOK",
+                }
+            },
+        },
+    )
+    with pytest.raises(ConfigError) as same_err2:
+        load_config(cfg_same2, env={"R_TOK": tok})
+    assert same_err2.value.key == "profiles.stand-in.reporter_token_ref"
+    assert "server.token_file" in same_err2.value.message
+
+
+# -- shared config.toml inheritance -------------------------------------------
+
+
+def test_dedicated_config_inherits_url_from_shared_config_toml(tmp_path: Path) -> None:
+    (tmp_path / "skills").mkdir()
+    disp = write(tmp_path, base(), name="dispatcher.toml")
+
+    # 1. Explicit env={} with no sibling/DATABEETS_CONFIG keeps default 4180.
+    settings, _ = load_config(disp, env={})
+    assert settings.server.url == "http://127.0.0.1:4180"
+
+    # 2. XDG $XDG_CONFIG_HOME/databeets/config.toml ([client].url) is inherited.
+    xdg = tmp_path / "xdg"
+    (xdg / "databeets").mkdir(parents=True)
+    (xdg / "databeets" / "config.toml").write_text(
+        '[client]\nurl = "http://127.0.0.1:4191"\n'
+    )
+    s_xdg, _ = load_config(disp, env={"XDG_CONFIG_HOME": str(xdg)})
+    assert s_xdg.server.url == "http://127.0.0.1:4191"
+
+    # 3. Sibling config.toml (top-level url) overrides XDG.
+    (tmp_path / "config.toml").write_text('url = "http://127.0.0.1:4192"\n')
+    s_sib, _ = load_config(disp, env={"XDG_CONFIG_HOME": str(xdg)})
+    assert s_sib.server.url == "http://127.0.0.1:4192"
+
+    # 4. DATABEETS_CONFIG overrides sibling.
+    override_cfg = tmp_path / "override.toml"
+    override_cfg.write_text('url = "http://127.0.0.1:4193"\n')
+    s_env, _ = load_config(
+        disp, env={"XDG_CONFIG_HOME": str(xdg), "DATABEETS_CONFIG": str(override_cfg)}
+    )
+    assert s_env.server.url == "http://127.0.0.1:4193"
+
+    # 5. Explicit server.url in dispatcher.toml overrides everything.
+    explicit = write(
+        tmp_path, base(server={"url": "http://127.0.0.1:4555"}), name="explicit.toml"
+    )
+    s_exp, _ = load_config(
+        explicit,
+        env={"XDG_CONFIG_HOME": str(xdg), "DATABEETS_CONFIG": str(override_cfg)},
+    )
+    assert s_exp.server.url == "http://127.0.0.1:4555"
+
+
+def test_shared_config_toml_with_dispatcher_table(tmp_path: Path) -> None:
+    (tmp_path / "s1").mkdir()
+    (tmp_path / "s2").mkdir()
+    (tmp_path / "override-skills").mkdir()
+    shared = tmp_path / "config.toml"
+    shared.write_text(
+        'url = "http://127.0.0.1:4195"\n'
+        'skills = ["s1", "s2"]\n'
+        'org_brain = "brain"\n'
+        'repos_dir = "repos"\n'
+        "[server]\n"
+        "port = 4195\n"
+        "[client]\n"
+        'url = "http://127.0.0.1:4999"\n'
+        "[agents]\n"
+        'harness = "claude"\n'
+        "[inlets]\n"
+        'channel = "general"\n'
+        "[dispatcher]\n"
+        'actor = "dispatcher"\n'
+        'state_dir = "disp-state"\n'
+        "[dispatcher.server]\n"
+        'token_ref = "env:SHARED_D_TOK"\n'
+        "[dispatcher.profiles.stand-in]\n"
+        f'command = ["{sys.executable}", "{{card}}"]\n'
+        'reporter = "agent:stand-in"\n'
+    )
+    tok = make_token()
+    settings, secrets = load_config(shared, env={"SHARED_D_TOK": tok})
+    assert settings.actor == "dispatcher"
+    assert settings.state_dir == tmp_path / "disp-state"
+    assert settings.skills_dirs == (tmp_path / "s1", tmp_path / "s2")
+    assert settings.server.url == "http://127.0.0.1:4195"
+    assert settings.server.token_ref == "env:SHARED_D_TOK"
+    assert secrets.dispatcher_token == tok
+
+    # Explicit [dispatcher.server].url and [dispatcher].skills_dir win over top-level.
+    shared_override = tmp_path / "override-config.toml"
+    shared_override.write_text(
+        'url = "http://127.0.0.1:4195"\n'
+        'skills = ["s1"]\n'
+        "[dispatcher]\n"
+        'actor = "dispatcher"\n'
+        'skills_dir = "override-skills"\n'
+        "[dispatcher.server]\n"
+        'url = "http://127.0.0.1:4333"\n'
+        "[dispatcher.profiles.stand-in]\n"
+        f'command = ["{sys.executable}"]\n'
+        'reporter = "agent:stand-in"\n'
+    )
+    s2, _ = load_config(shared_override, env={})
+    assert s2.server.url == "http://127.0.0.1:4333"
+    assert s2.skills_dirs == (tmp_path / "override-skills",)

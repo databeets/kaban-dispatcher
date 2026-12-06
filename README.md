@@ -50,7 +50,7 @@ kaban-dispatcher --help
 kaban-dispatcher --version
 ```
 
-It runs in the foreground with one configuration file, `kaban-dispatcher.toml` in the working directory unless `--config <file>` (or `--config=<file>`) names another. A start goes: the configuration (any error stops the start before anything is sent), one `dispatcher.started` log line, reaching the server (`GET /api/v1/boards`, retried for up to `timing.start_timeout` seconds), the identity check (`GET /api/v1/whoami`), the event stream, and then the start-up sweep.
+It runs in the foreground with one configuration file, resolved in order: `--config <file>` (or `--config=<file>`), `KABAN_DISPATCHER_CONFIG` (if set and non-empty), `$XDG_CONFIG_HOME/databeets/dispatcher.toml` or `~/.config/databeets/dispatcher.toml` (if it exists), `$XDG_CONFIG_HOME/databeets/config.toml` or `~/.config/databeets/config.toml` (if it exists and contains a `[dispatcher]` table), or `kaban-dispatcher.toml` in the working directory. A start goes: the configuration (any error stops the start before anything is sent), one `dispatcher.started` log line, reaching the server (`GET /api/v1/boards`, retried for up to `timing.start_timeout` seconds), the identity check (`GET /api/v1/whoami`), the event stream, and then the start-up sweep.
 
 `--check` validates the configuration, reaches the server once, makes the identity check, reads each served board's workflow and logs one `check.ok`, `check.problem` or `check.note` line per finding. It sends no `POST`, starts no command and creates no folder.
 
@@ -74,20 +74,23 @@ To use it on a board: make the board's `agent` lanes name a `skill` and a `runne
 
 ## Configuration
 
-One TOML file, read once at start-up: top-level keys and the tables `server`, `timing` and `profiles` (1 to 50 profiles, each a table named after a runner). Relative paths are taken from the configuration file's folder, not the working directory, and a leading `~` is expanded. Every key not marked required has the default shown; a key the configuration does not have, at any level, is an error, and every error names the key path (such as `profiles.planner.command[1]`).
+One TOML file, read once at start-up: top-level keys and the tables `server`, `timing` and `profiles` (1 to 50 profiles, each a table named after a runner). Shared `~/.config/databeets/config.toml` files with a `[dispatcher]` table are also supported (`[dispatcher]` is extracted as the dispatcher config, inheriting top-level `url` or `[client].url` into `server.url` and top-level `skills` into `skills_dirs` when omitted, while ignoring unrelated sections); dedicated files that omit `server.url` also inherit `url` / `[client].url` from a sibling `config.toml`, `$DATABEETS_CONFIG`, or `$XDG_CONFIG_HOME/databeets/config.toml` (`~/.config/databeets/config.toml`) before falling back to `http://127.0.0.1:4180`. Relative paths are taken from the configuration file's folder, not the working directory, and a leading `~` is expanded. Every key not marked required has the default shown; a key the configuration does not have, at any level, is an error, and every error names the key path (such as `profiles.planner.command[1]`).
 
 ```toml
 actor = "dispatcher"            # required; this dispatcher's own actor name
 boards = ["factory"]            # optional; left out: every board on the server
-state_dir = "state"             # run folders, process records, `lock`; every folder 0700
+state_dir = "state"             # run folders, process records, `lock`; every folder 0700 (supports `~`)
+# state_dir = "~/.local/share/databeets/dispatcher"
 skills_dir = "skills"           # must exist; skill <name> is <dir>/<name>/SKILL.md or <dir>/<name>.md
-# skills_dirs = ["~/work-skills/skills", "skills"]  # optional ordered list (first match wins); cannot be set with skills_dir
+# skills_dirs = ["~/.config/databeets/skills", "skills"]  # optional ordered list (first match wins); cannot be set with skills_dir
 max_runs = 4                    # 1..64, runs in progress in all
-log_file = "dispatcher.log"     # optional; every log line is also appended here
+log_file = "dispatcher.log"     # optional; every log line is also appended here (supports `~`)
+# log_file = "~/.local/state/databeets/logs/kaban-dispatcher.log"
 
 [server]
-url = "http://127.0.0.1:4100"   # http(s)://host[:port][/], no path
-token_file = "dispatcher.token" # optional; needed with identity on
+url = "http://127.0.0.1:4180"   # http(s)://host[:port][/], no path
+token_file = "dispatcher.token" # optional; needed with identity on (or use `token_ref`)
+# token_ref = "keychain:databeets.kaban/dispatcher"  # alternative to `token_file` (`keychain:`, `file:`, `env:`)
 
 [timing]                        # seconds, integer or decimal
 sweep_interval = 30             # 0.1..86400
@@ -105,7 +108,8 @@ stall_threshold = 300           # 10..86400; idle seconds before flagging a run 
 [profiles.planner]              # the name is what a lane's runner names
 command = ["harness", "--card", "{card}", "--skill", "{skill_file}"]  # required
 reporter = "agent:planner"      # required; the agent's actor, not the actor above
-reporter_token_file = "planner.token"  # optional; the reporter's token
+reporter_token_file = "planner.token"  # optional; the reporter's token (or use `reporter_token_ref`)
+# reporter_token_ref = "keychain:databeets.kaban/agent:planner"  # alternative to `reporter_token_file`
 workdir = "work"                # optional; default: the run folder
 timeout = 3600                  # 0.1..604800; the command's time limit
 max_parallel = 1                # 1..64; runs of this profile in progress at once
@@ -121,7 +125,8 @@ Rules worth knowing:
 - `boards`: 1 to 100 distinct keys, each matching `[a-z][a-z0-9]{1,19}`. A named board that is not on the server is noted once per absence (`board.skipped` `board-missing`) and served once it exists.
 - `skills_dir` and `skills_dirs`: set either a single `skills_dir` (default `"skills"`) or an ordered list of 1 to 100 directories in `skills_dirs` (setting both is an error); every listed folder must exist. For a lane's skill `<name>`, the dispatcher searches each directory in order, checking `<dir>/<name>/SKILL.md` first and falling back to `<dir>/<name>.md` (the first directory with the skill wins). Skill names must be safe single-segment names (no `/` or `..`).
 - `command`: 1 to 100 strings, never passed through a shell. The placeholders `{board}`, `{card}`, `{run}`, `{lane}`, `{run_dir}` and `{skill_file}` are filled in; `{{` and `}}` give literal braces; any other brace is an error. The program (the first element) must be found at start-up: a name without `/` on the `PATH` the command would get, or a path with `/`, relative to the configuration file's folder.
-- Token files hold exactly one token (`kaban_` and 64 lowercase hexadecimal characters) and at most one line break. A token-shaped text anywhere else in the configuration is an error. The configuration file and every token file must be private to their owner (no read or write bits for group or others, `chmod 600`); otherwise the start is refused, naming the file. With a token file named, a plain `http://` address may only be `127.0.0.1` or `localhost`, as the Kaban client's rule says (`[::1]` is refused, and `http://localhost` is always reached at `127.0.0.1`); `https://` is not limited. A reporter's token must not be the dispatcher's. None of this protects a token from the command itself: see "The same-user limit" above.
+- Token files hold exactly one token (`kaban_` and 64 lowercase hexadecimal characters) and at most one line break. A token-shaped text anywhere else in the configuration is an error. The configuration file and every token file must be private to their owner (no read or write bits for group or others, `chmod 600`); otherwise the start is refused, naming the file. With a token file or secret reference named, a plain `http://` address may only be `127.0.0.1` or `localhost`, as the Kaban client's rule says (`[::1]` is refused, and `http://localhost` is always reached at `127.0.0.1`); `https://` is not limited. A reporter's token must not be the dispatcher's. None of this protects a token from the command itself: see "The same-user limit" above.
+- `token_ref` and `reporter_token_ref` (mutually exclusive with `token_file` and `reporter_token_file` in the same table) accept a unified secret reference: `keychain:<service>/<account>` (macOS Keychain via `/usr/bin/security`; `service` matches `^[A-Za-z0-9._:-]+$`, `account` matches `^[A-Za-z0-9._:@/-]+$`), `file:<path>` (expands `~`, resolves relative to the configuration file's folder, enforces `0600` permissions), or `env:<VAR>` (reads from the process environment). Resolved tokens are validated against the same `kaban_` + 64-hex format and are never written to errors or logs.
 
 The `dispatcher.started` line carries `settings`: the whole configuration with every default filled in, paths absolute, token files as paths only, and each value of a profile's `env` written `"***"`.
 
@@ -139,7 +144,8 @@ The command runs as the leader of a new process group, in the profile's `workdir
 | `KABAN_BOARD`, `KABAN_CARD`, `KABAN_RUN`, `KABAN_LANE`, `KABAN_LANE_REVISION` | the run's |
 | `KABAN_RUNNER` | the profile's name |
 | `KABAN_ACTOR` | the profile's `reporter` |
-| `KABAN_TOKEN` | the reporter's token; unset without `reporter_token_file` |
+| `KABAN_NO_CONFIG` | always `1` (isolates spawned agents from `~/.config/databeets/kaban.toml` and owner Keychain credentials) |
+| `KABAN_TOKEN` | the reporter's token; unset without `reporter_token_file` or `reporter_token_ref` |
 | `KABAN_SKILL` | the lane's skill name; unset when none |
 | `KABAN_SKILL_FILE` | absolute path of `skill.md` in the run folder |
 | `KABAN_RUN_DIR` | absolute path of the run folder |

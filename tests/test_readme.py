@@ -23,12 +23,31 @@ def key_names(value: Any, skip: set[str]) -> set[str]:
 
 def test_every_key_is_named(tmp_path: Path) -> None:
     (tmp_path / "skills").mkdir()
-    profile = {"command": [sys.executable], "reporter": "agent:x"}
+    profile = {
+        "command": [sys.executable],
+        "reporter": "agent:x",
+        "reporter_token_ref": "env:R_TOKEN",
+    }
     path = tmp_path / "dispatcher.toml"
-    path.write_text(toml_text({"actor": "d", "profiles": {"p": profile}}))
-    settings, _ = load_config(path)
+    path.write_text(
+        toml_text(
+            {
+                "actor": "d",
+                "server": {"token_ref": "env:D_TOKEN"},
+                "profiles": {"p": profile},
+            }
+        )
+    )
+    tok = "kaban_" + "a" * 64
+    tok2 = "kaban_" + "b" * 64
+    settings, _ = load_config(path, env={"D_TOKEN": tok, "R_TOKEN": tok2})
     names = key_names(settings_json(settings), skip={"p"})
-    assert "kill_grace" in names and "reporter_token_file" in names
+    assert {
+        "kill_grace",
+        "reporter_token_file",
+        "token_ref",
+        "reporter_token_ref",
+    } <= names
     for name in sorted(names):
         assert f"{name} = " in README or f"`{name}`" in README, name
 

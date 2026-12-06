@@ -202,6 +202,34 @@ def test_check_with_reporter_token_when_identity_on(tmp_path: Path) -> None:
         kaban.stop()
 
 
+def test_check_with_token_ref_when_identity_on(tmp_path: Path) -> None:
+    tokens = Tokens()
+    kaban = FakeKaban(
+        tokens={
+            tokens.dispatcher: "dispatcher",
+            tokens.agent: "agent:stand-in",
+            tokens.owner: "owner",
+        }
+    ).start()
+    kaban.create_board("build")
+    folder = Folder(tmp_path / "F", kaban)
+    try:
+        folder.config(
+            server={"url": kaban.url, "token_ref": "env:D_TOKEN"},
+            profile={"reporter_token_ref": "env:A_TOKEN"},
+        )
+        program = folder.run(
+            "--check",
+            env={"D_TOKEN": tokens.dispatcher, "A_TOKEN": tokens.agent},
+        )
+        status = program.wait(timeout=10)
+        lines = program.lines()
+        assert status == 0
+        assert findings(lines, "check.problem") == []
+    finally:
+        kaban.stop()
+
+
 def test_check_with_server_token_and_identity_off_is_only_noted(
     build: FakeKaban, folder: Folder
 ) -> None:

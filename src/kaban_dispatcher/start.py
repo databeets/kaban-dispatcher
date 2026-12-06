@@ -12,9 +12,13 @@ def identity_problem(services: Services, identity: Identity) -> int | None:
     """Exit status 3 when the token is another actor's; None when it passes."""
     actor = services.settings.actor
     if identity.identity and identity.actor != actor:
+        if services.settings.server.token_ref is not None:
+            source = "from server.token_ref"
+        else:
+            source = "in server.token_file"
         services.log.emit(
             "config.invalid",
-            f"actor: the token in server.token_file is the token of {identity.actor}, "
+            f"actor: the token {source} is the token of {identity.actor}, "
             f"not of {actor}",
             key="actor",
         )

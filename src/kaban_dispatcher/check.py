@@ -125,23 +125,32 @@ async def run_check(services: Services) -> int:
                 profile=name,
                 reason="profile-unused",
             )
+    has_server_token = (
+        settings.server.token_file is not None or settings.server.token_ref is not None
+    )
     if identity.identity:
         for name, profile in settings.profiles.items():
-            if profile.reporter_token_file is None:
+            if (
+                profile.reporter_token_file is None
+                and profile.reporter_token_ref is None
+            ):
                 problems += 1
                 log.emit(
                     "check.problem",
-                    f"profile {name} has no reporter_token_file "
+                    f"profile {name} has no reporter_token_file or reporter_token_ref "
                     "while server identity is on",
                     subject="profile",
                     reason="reporter-token-missing",
                 )
-    elif settings.server.token_file is not None:
+    elif has_server_token:
         for name, profile in settings.profiles.items():
-            if profile.reporter_token_file is None:
+            if (
+                profile.reporter_token_file is None
+                and profile.reporter_token_ref is None
+            ):
                 log.emit(
                     "check.note",
-                    f"profile {name} has no reporter_token_file "
+                    f"profile {name} has no reporter_token_file or reporter_token_ref "
                     "(server identity is off)",
                     subject="profile",
                     profile=name,

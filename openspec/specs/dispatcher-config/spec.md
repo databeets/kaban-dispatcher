@@ -80,7 +80,7 @@ The top level SHALL hold `actor` (required), `boards`, `state_dir` (default `"st
 - **THEN** it is refused as a configuration error naming `boards[1]`
 
 ### Requirement: Server keys
-The table `server` SHALL hold `url` (default `"http://127.0.0.1:4100"`) and `token_file` (default none). `url` SHALL be `http://` or `https://`, a host, an optional port and an optional trailing `/`, with no path, query, fragment or user name.
+The table `server` SHALL hold `url` (default `"http://127.0.0.1:4180"`) and `token_file` (default none). `url` SHALL be `http://` or `https://`, a host, an optional port and an optional trailing `/`, with no path, query, fragment or user name.
 
 #### Scenario: Address with a path
 - **GIVEN** `C` with `url = "http://127.0.0.1:P/api/v1"`
@@ -90,7 +90,7 @@ The table `server` SHALL hold `url` (default `"http://127.0.0.1:4100"`) and `tok
 #### Scenario: Default address
 - **GIVEN** `C` without `url`
 - **WHEN** the dispatcher is started
-- **THEN** its `dispatcher.started` line has `settings.server.url` `"http://127.0.0.1:4100"`
+- **THEN** its `dispatcher.started` line has `settings.server.url` `"http://127.0.0.1:4180"`
 
 ### Requirement: Timing keys
 The table `timing` SHALL hold numbers of seconds, integer or decimal: `sweep_interval` (default 30, 0.1 to 86,400), `stream_silence` (15, 1 to 3,600), `request_timeout` (10, 0.1 to 300), `retry_initial` (1, 0.05 to 60), `retry_max` (30, 0.05 to 3,600), `start_timeout` (30, 0 to 3,600), `kill_grace` (10, 0.1 to 600), `exit_grace` (30, 0 to 3,600), `stop_timeout` (30, 1 to 3,600).
@@ -252,7 +252,7 @@ A string anywhere in the configuration file that contains `kaban_` followed by 6
 The dispatcher SHALL keep the Kaban client's rule ("No token in clear text to another host", `cli-basics`): when any token file is named and `url` starts with `http://`, its host SHALL be `127.0.0.1` or `localhost`, and any other host, `[::1]` included, SHALL be refused at start as a configuration error naming `server.url`. A `url` starting with `https://` is not limited by this rule.
 
 #### Scenario: Plain HTTP to another host with a token
-- **GIVEN** `C` with `url = "http://kaban.example:4100"` and a valid token file named by `server.token_file`
+- **GIVEN** `C` with `url = "http://kaban.example:4180"` and a valid token file named by `server.token_file`
 - **WHEN** the dispatcher is started
 - **THEN** it is refused as a configuration error naming `server.url`
 

@@ -265,8 +265,9 @@ class Folder:
         environment = {
             key: value
             for key, value in os.environ.items()
-            if not key.startswith("KABAN_")
+            if not key.startswith("KABAN_") and key != "DATABEETS_CONFIG"
         }
+        environment.setdefault("XDG_CONFIG_HOME", str(self.path / ".empty-xdg-config"))
         environment.update(env or {})
         started = Program(argv, cwd or self.path, environment, name, umask)
         self.programs.append(started)
@@ -287,6 +288,14 @@ def end_stand_ins(root: Path) -> None:
     for child in root.rglob("child-*.txt"):
         with contextlib.suppress(ProcessLookupError, PermissionError, ValueError):
             os.kill(int(child.read_text()), signal.SIGKILL)
+
+
+@pytest.fixture(autouse=True)
+def isolate_databeets_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keep tests isolated from any live host `~/.config/databeets` files."""
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / ".empty-xdg-config"))
+    monkeypatch.delenv("DATABEETS_CONFIG", raising=False)
+    monkeypatch.delenv("KABAN_DISPATCHER_CONFIG", raising=False)
 
 
 @pytest.fixture(autouse=True)

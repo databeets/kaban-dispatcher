@@ -202,6 +202,7 @@ def test_what_the_command_gets(build: FakeKaban, folder: Folder) -> None:
     env = {
         "KABAN_TOKEN_FILE": "/nowhere",
         "KABAN_PORT": "1",
+        "KABAN_NO_CONFIG": "0",
         "CHECK_MARK": "kept",
         "SSH_AUTH_SOCK": "/tmp/agent.sock",
         "CLOUD_SECRET_ACCESS_KEY": "made-up-secret",
@@ -252,6 +253,7 @@ def test_what_the_command_gets(build: FakeKaban, folder: Folder) -> None:
         "KABAN_LANE_REVISION",
         "KABAN_RUNNER",
         "KABAN_ACTOR",
+        "KABAN_NO_CONFIG",
         "KABAN_SKILL",
         "KABAN_SKILL_FILE",
         "KABAN_RUN_DIR",
@@ -270,6 +272,7 @@ def test_what_the_command_gets(build: FakeKaban, folder: Folder) -> None:
         "KABAN_LANE_REVISION": "2",
         "KABAN_RUNNER": "stand-in",
         "KABAN_ACTOR": "agent:stand-in",
+        "KABAN_NO_CONFIG": "1",
         "KABAN_SKILL": "do-work",
         "KABAN_BUDGET_USD": "2.5",
     }

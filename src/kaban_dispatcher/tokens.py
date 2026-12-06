@@ -3,6 +3,9 @@
 import os
 import re
 import stat
+import subprocess
+import sys
+from collections.abc import Mapping
 from pathlib import Path
 
 TOKEN_FORM = re.compile(r"kaban_[0-9a-f]{64}")
@@ -58,6 +61,158 @@ class PrivateFileError(Exception):
 
 
 _SHARED_BITS = 0o066  # read or write for group or others
+_KEYCHAIN_SERVICE = re.compile(r"[A-Za-z0-9._:-]+")
+_KEYCHAIN_ACCOUNT = re.compile(r"[A-Za-z0-9._:@/-]+")
+_ENV_VAR = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+_KEYCHAIN_TIMEOUT_SECONDS = 10
+
+
+class SecretRefError(Exception):
+    """A secret reference that is invalid or cannot be resolved to one token.
+
+    The message never holds anything of the resolved secret's content.
+    """
+
+
+def expand_user_path(raw: str, env: Mapping[str, str] | None = None) -> Path:
+    """Expand a leading `~` (using `env['HOME']` when given) to a `Path`."""
+    environ = os.environ if env is None else env
+    if raw == "~":
+        home = environ.get("HOME")
+        if home:
+            return Path(home)
+    elif raw.startswith("~/"):
+        home = environ.get("HOME")
+        if home:
+            return Path(home) / raw[2:]
+    return Path(raw).expanduser()
+
+
+def parse_secret_ref(ref: str) -> tuple[str, str]:
+    """Validate secret-reference syntax and return `(scheme, target)`."""
+    if not ref or "\x00" in ref:
+        raise SecretRefError(
+            "must be a secret reference (keychain:<service>/<account>, "
+            "file:<path>, or env:<VAR>)"
+        )
+    scheme, sep, target = ref.partition(":")
+    if not sep:
+        raise SecretRefError("must start with keychain:, file:, or env:")
+    if scheme == "keychain":
+        service, slash, account = target.partition("/")
+        if not slash or not service or not account:
+            raise SecretRefError(
+                "keychain reference must have the form keychain:<service>/<account>"
+            )
+        if _KEYCHAIN_SERVICE.fullmatch(service) is None:
+            raise SecretRefError(
+                "keychain service name may contain only [A-Za-z0-9._:-]"
+            )
+        if _KEYCHAIN_ACCOUNT.fullmatch(account) is None:
+            raise SecretRefError(
+                "keychain account name may contain only [A-Za-z0-9._:@/-]"
+            )
+        return scheme, target
+    if scheme == "file":
+        if not target or "\x00" in target:
+            raise SecretRefError("file: reference must name a path")
+        return scheme, target
+    if scheme == "env":
+        if _ENV_VAR.fullmatch(target) is None:
+            raise SecretRefError(
+                "env: reference must name a valid environment variable"
+            )
+        return scheme, target
+    raise SecretRefError(
+        f"unsupported secret reference scheme {scheme!r}; use keychain:, file:, or env:"
+    )
+
+
+def _read_keychain_token(service: str, account: str) -> str:
+    if sys.platform != "darwin":
+        raise SecretRefError(
+            "keychain: token_ref is only supported on macOS; use file: or env: instead"
+        )
+    cmd = [
+        "/usr/bin/security",
+        "find-generic-password",
+        "-s",
+        service,
+        "-a",
+        account,
+        "-w",
+    ]
+    try:
+        proc = subprocess.run(
+            cmd,
+            capture_output=True,
+            stdin=subprocess.DEVNULL,
+            timeout=_KEYCHAIN_TIMEOUT_SECONDS,
+        )
+    except subprocess.TimeoutExpired:
+        raise SecretRefError(
+            f"keychain lookup timed out for {service}/{account}"
+        ) from None
+    except OSError as error:
+        reason = error.strerror or type(error).__name__
+        raise SecretRefError(
+            f"cannot run /usr/bin/security for {service}/{account}: {reason}"
+        ) from None
+    if proc.returncode == 44:
+        raise SecretRefError(
+            f"keychain item not found for service {service} and account {account}"
+        )
+    if proc.returncode != 0:
+        raise SecretRefError(
+            f"keychain lookup failed for {service}/{account} "
+            f"(exit status {proc.returncode})"
+        )
+    stdout = proc.stdout
+    if isinstance(stdout, str):
+        raw = stdout.encode("utf-8", errors="surrogateescape")
+    elif stdout is None:
+        raw = b""
+    else:
+        raw = stdout
+    token = parse_token(raw)
+    if token is None:
+        raise SecretRefError(
+            f"keychain item {service}/{account} does not hold one token "
+            "(kaban_ and 64 lowercase hexadecimal characters)"
+        )
+    return token
+
+
+def resolve_secret_ref(
+    ref: str,
+    *,
+    base: Path | None = None,
+    env: Mapping[str, str] | None = None,
+) -> str:
+    """Resolve `keychain:`, `file:`, or `env:` reference to one validated token."""
+    scheme, target = parse_secret_ref(ref)
+    environ = os.environ if env is None else env
+    if scheme == "keychain":
+        service, _, account = target.partition("/")
+        return _read_keychain_token(service, account)
+    if scheme == "file":
+        resolved_base = Path.cwd() if base is None else base
+        expanded = expand_user_path(target, environ)
+        path = Path(os.path.abspath(resolved_base / expanded))
+        try:
+            return read_token_file(path)
+        except TokenFileError as error:
+            raise SecretRefError(str(error)) from None
+    assert scheme == "env"
+    if target not in environ:
+        raise SecretRefError(f"environment variable {target} is not set")
+    value = environ[target]
+    if TOKEN_FORM.fullmatch(value) is None:
+        raise SecretRefError(
+            f"environment variable {target} does not hold one token "
+            "(kaban_ and 64 lowercase hexadecimal characters)"
+        )
+    return value
 
 
 def read_private_file(path: Path, limit: int) -> bytes:
