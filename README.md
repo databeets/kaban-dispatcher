@@ -10,7 +10,7 @@
 
 It has no model inside. Any AI orchestration happens inside one lane, within the harness the dispatcher starts. Several dispatchers can run side by side, each serving its own runner profiles, on one machine or several; the server's claim rule makes sure a card is taken once.
 
-Status: built and tested against real SQLite Kaban servers (originating from `openspec/changes/archive/2026-11-28-add-dispatcher/`), supporting 5 adapters (`command`, `claude`, `antigravity`, `opencode`, `pi`), per-card git worktrees, periodic 30s ETA/stuck monitoring (`PUT .../eta`), and configurable concurrency.
+Status: built and tested against real SQLite Kaban servers, supporting 5 adapters (`command`, `claude`, `antigravity`, `opencode`, `pi`), per-card git worktrees, periodic 30s ETA/stuck monitoring (`PUT .../eta`), and configurable concurrency.
 
 ## The same-user limit: read this first
 
@@ -414,13 +414,8 @@ with a skill file (`skills/<the lane's skill>/SKILL.md` or `skills/<the lane's s
 
 ## How work is done here
 
-- Requirements live as OpenSpec changes in `openspec/`. A change is approved before any code is written.
-- Acceptance checks are written from the scenarios, kept apart from the implementation, before it is built.
-
-## Setup
-
-- Install the OpenSpec CLI, for example with Homebrew: `brew install openspec`.
-- Turn off its usage telemetry before first use: `openspec config set telemetry.enabled false`, or set `OPENSPEC_TELEMETRY=0` (and `DO_NOT_TRACK=1`) when running it.
+- This README is the contract for the program's behaviour: the configuration, the command line, the environment and run folder given to a command, the log and the exit statuses. A change to behaviour updates this README and the tests in `tests/` together.
+- The reasons behind the design, the alternatives turned down, and what the program assumes about the Kaban server are in [`docs/design-notes.md`](docs/design-notes.md).
 
 ## License
 

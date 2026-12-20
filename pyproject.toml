@@ -29,8 +29,6 @@ exclude-newer = "2026-11-13T00:00:00Z"
 [tool.ruff]
 line-length = 88
 target-version = "py314"
-# The OpenSpec documents are not code to format (ruff also formats code in Markdown).
-extend-exclude = ["openspec"]
 
 [tool.ruff.lint]
 select = ["E", "F", "W", "I", "B", "UP", "SIM"]
